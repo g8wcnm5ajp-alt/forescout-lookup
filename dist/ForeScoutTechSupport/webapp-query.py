@@ -235,6 +235,12 @@ Verbs (see the plan this was built from, forescout-lookup):
     dbcheck                 no args -- every box's Postgres table list
                             with sizes (catalogue only, no scans); the
                             Appliances tab's Database check compares them
+    licenseusage            no args -- every licence's capacity and used
+                            count on this EM (Live Analyze tab's License
+                            Usage): the module status cache plus
+                            fstool check_license / get_licensing_mode.
+                            Read-only; never calc_license_status, which
+                            restarts the RMS server
     analyzetap <target> <window|all> <top_n> <history_days>
                             runs high-admission-trace.sh's `tap` mode
                             live against target: which endpoints keep it
@@ -4407,6 +4413,137 @@ def do_dbcheck():
     }))
 
 
+LICENSE_CACHE_DIR = "/usr/local/forescout/etc/modules/cache"
+CHECK_LICENSE_RE = re.compile(
+    r"^(?:License|Module)(?: License)? (Label|Unique Name|Status|Start date|Expiration Time|Expired At|Type|Capacity): (.*)$"
+)
+
+
+def _parse_check_license(text):
+    """fstool check_license's per-licence blocks -> {unique name: {label, status, type, start, expires}}.
+    Flexx prints "License <field>:", per-appliance mode "Module <field>:" / "Module License <field>:";
+    a block starts at its Label line and is keyed by the Unique Name line after it."""
+    found, cur = {}, None
+    for line in text.splitlines():
+        m = CHECK_LICENSE_RE.match(line.strip())
+        if not m:
+            continue
+        field, value = m.group(1), m.group(2).strip()
+        if field == "Label":
+            cur = {"label": value}
+        elif cur is None:
+            continue
+        elif field == "Unique Name":
+            found[value] = cur
+        elif field in ("Expiration Time", "Expired At"):
+            cur["expires"] = value
+        else:
+            cur[{"Start date": "start"}.get(field, field.lower())] = value
+    return found
+
+
+def _license_cache_entry(path):
+    """One etc/modules/cache/<licence>.xml (FSModulesStatusManager's cache of the licence status the
+    Console shows): capacity from MODULE_LICENSE/LIMITS (max_hosts, -1 = unlimited), the raw
+    counters from COUNT_DATA/HOST_COUNT. No COUNT_DATA = no count has come back for that licence
+    (the Console shows "Loading"). Which counter is the "used" figure is decided by
+    _license_used(), which needs the licensing mode."""
+    name = os.path.basename(path)[:-4]
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError) as e:
+        return {"name": name, "error": f"could not read {os.path.basename(path)}: {e}"}
+    lic = root.find("MODULE_LICENSE")
+    limits = lic.find("LIMITS") if lic is not None else None
+    capacity, expires = None, None
+    if limits is not None:
+        values = [l.get("value") for l in limits.findall("LIMIT") if l.get("license_limit_id") == "max_hosts"]
+        if values and values[0].lstrip("-").isdigit():
+            capacity = int(values[0])
+        exp = limits.get("expiration_time", "")
+        if exp.isdigit() and int(exp) > 0:
+            expires = format_epoch(int(exp) // 1000)
+    counters, counted_at = None, None
+    count = root.find("COUNT_DATA")
+    if count is not None:
+        counters = {h.get("limit_calculator_id"): int(h.get("count"))
+                    for h in count.findall("HOST_COUNT") if (h.get("count") or "").isdigit()}
+        last = count.get("last_time", "")
+        if last.isdigit() and int(last) > 0:
+            counted_at = format_epoch(int(last) // 1000)
+    return {
+        "name": root.get("module_name") or name, "state": root.get("type"),
+        "term": lic.get("term") if lic is not None else None,
+        "capacity": capacity, "expires": expires, "counters": counters, "counted_at": counted_at,
+    }
+
+
+SUB_SCOPING_TOTAL = "sub-scoping-total"
+
+
+def _license_used(counters, sub_scoping, rule_names):
+    """(used, basis, by_policy, extras) the way the Console picks it (FSModulesGUIHelper
+    .getLimitCalculatorID): with sub-scoping on (Flexx + module.sub.scoping.enabled, default true)
+    eyeControl and every eyeExtend module count sub-scoping-total -- hosts in scope of the
+    policies that use the module, one sub-scoping-<policy id> counter per policy (the id is the
+    nprules.xml RULE ID). Otherwise the licence form's own counter: total_hosts, or recover's
+    recover_total_hosts. Anything else (recover's failover/HA hosts) comes back as extras."""
+    if not counters:
+        return None, None, [], {}
+    by_policy = []
+    for key, n in counters.items():
+        if key.startswith("sub-scoping-") and key != SUB_SCOPING_TOTAL:
+            rid = key[len("sub-scoping-"):]
+            by_policy.append({"policy": rule_names.get(rid) or f"policy {rid} (no longer in nprules.xml)", "count": n})
+    by_policy.sort(key=lambda r: (-r["count"], r["policy"]))
+    plain = {k: v for k, v in counters.items() if not k.startswith("sub-scoping-")}
+    if sub_scoping and SUB_SCOPING_TOTAL in counters:
+        return counters[SUB_SCOPING_TOTAL], "hosts in scope of the policies using it", by_policy, plain
+    main = [k for k in plain if k == "total_hosts" or k.endswith("_total_hosts")]
+    if len(main) == 1:
+        return plain[main[0]], "all hosts", by_policy, {k: v for k, v in plain.items() if k != main[0]}
+    if len(plain) == 1:
+        key = next(iter(plain))
+        return plain[key], key, by_policy, {}
+    return None, None, by_policy, plain
+
+
+def do_licenseusage():
+    """Live Analyze tab's License Usage -- David's ask, 2026-10-19: every licence's capacity and how
+    much of it is used, eyeExtend modules included. No fstool verb prints per-module usage
+    (check_license = capacity only), so the numbers come from the Console's own source, the module
+    status cache; check_license supplies the labels, status and dates. Read-only, EM only (the
+    licences live here, not on the appliances)."""
+    mode_out, _, _ = run(["fstool", "get_licensing_mode"], timeout=30)
+    mode = {"cl": "Flexx", "pal": "Per-appliance"}.get(mode_out.strip(), mode_out.strip() or None)
+    prop_out, _, _ = run(["fstool", "get_property", "module.sub.scoping.enabled"], timeout=30)
+    sub_scoping = mode == "Flexx" and prop_out.strip().partition("=")[2].strip().lower() != "false"
+    check_out, check_err, check_rc = run(["fstool", "check_license"], timeout=120)
+    labels = _parse_check_license(check_out)
+    if not os.path.isdir(LICENSE_CACHE_DIR):
+        fail(f"{LICENSE_CACHE_DIR} does not exist on this EM, so there are no licence counts to read. "
+             f"fstool check_license said: {(check_out or check_err).strip()[:3000]}")
+    try:
+        rule_names = {rid: r["name"] for rid, r in _parse_nprules().items()}
+    except (ET.ParseError, OSError):
+        rule_names = {}
+    licences = []
+    for f in sorted(os.listdir(LICENSE_CACHE_DIR)):
+        if not f.endswith(".xml"):
+            continue
+        entry = _license_cache_entry(os.path.join(LICENSE_CACHE_DIR, f))
+        entry.update({k: v for k, v in labels.get(entry["name"], {}).items() if k != "capacity"})
+        used, basis, by_policy, extras = _license_used(entry.get("counters"), sub_scoping, rule_names)
+        entry.update({"used": used, "basis": basis, "by_policy": by_policy, "extras": extras})
+        entry.pop("counters", None)
+        licences.append(entry)
+    print(json.dumps({
+        "em": EM_IP, "generated": format_epoch(int(time.time())), "mode": mode, "sub_scoping": sub_scoping,
+        "licences": licences,
+        "check_license": (check_out if check_rc == 0 else (check_out + check_err)).strip(),
+    }))
+
+
 CORRELATE_SCRIPT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bundle-correlate.py")
 MAX_CORRELATE_BUNDLES = 8
 
@@ -5384,6 +5521,9 @@ def main():
     if original.strip() == "dbcheck":
         return do_dbcheck()
 
+    if original.strip() == "licenseusage":
+        return do_licenseusage()
+
     m = re.fullmatch(
         rf"techsupporttargetcollect ({TARGET_RE}) (-|{DEBUGSET_PLUGIN_RE}(?:,{DEBUGSET_PLUGIN_RE})*) "
         rf"(\d{{1,4}}[mh]) ({COMPANY_NAME_RE.pattern[1:-1]}) ([01]) ({CASE_REF_RE.pattern[1:-1]})"
@@ -5655,7 +5795,7 @@ def main():
         "arplist <ip> | appliances | runshowerrors <target> <N>m|h | "
         "pluginlist <target> | "
         "analyzeadm <target> <bundle|-> <window> <switch_filter|-> <top_n> <spike_n> <stale_days> | "
-        "analyzetap <target> <window|all> <top_n> <history_days> | dbcheck | "
+        "analyzetap <target> <window|all> <top_n> <history_days> | dbcheck | licenseusage | "
         "pluginlogszip <target> <plugin,...> <start>:<end> | "
         "bundleupload <filename> | bundleuploadcleanup <path> | bundleuploadlist | "
         "bundlepartappend <filename> <index> <count> <size> | bundlepartfinish <filename> <count> | bundlepartabort <filename> | "

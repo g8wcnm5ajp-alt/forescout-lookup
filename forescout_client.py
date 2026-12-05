@@ -786,6 +786,12 @@ def db_check(timeout=150):
     return _run_verb("dbcheck", timeout=timeout)
 
 
+def license_usage(timeout=150):
+    """Every licence's capacity and used count on the EM (webapp-query.py's licenseusage) -- the
+    Live Analyze tab's License Usage. Read-only."""
+    return _run_verb("licenseusage", timeout=timeout)
+
+
 TAP_WINDOW_RE = re.compile(r"^(?:\d{1,5}[smhd]|all)$")
 
 

@@ -778,6 +778,24 @@
             </div>
             <pre id="radius-live-output" class="analyze-output analyze-output-mono" style="display:none;"></pre>
         </div>
+        <div class="card no-print" id="license-usage-card">
+            <h3>License Usage <span class="muted">(every licence's capacity and how much of it is used -- eyeSight, eyeControl, eyeRecover and each eyeExtend module)</span></h3>
+            <p class="hint">Runs on the EM, where the licences live -- the target picked in <strong>1. Target</strong> is not used.
+                Read-only: status, type and expiry come from <code>fstool check_license</code>; the used count is the figure the
+                Console's own licence page shows, read from the EM's module status cache (<code>etc/modules/cache</code>). In Flexx
+                mode eyeControl and the eyeExtend modules count only the hosts in scope of the policies that use them, listed per
+                policy. Never runs <code>calc_license_status</code> (that restarts the licence server).</p>
+            <div class="tree-filter-row">
+                <button type="button" id="license-usage-btn">Check license usage</button>
+                <span class="hint" id="license-usage-status"></span>
+            </div>
+            <div id="license-usage-tools" style="display:none; margin:0.5rem 0;">
+                <button type="button" id="license-usage-print" class="btn-small btn-secondary">Print</button>
+                <a href="#" id="license-usage-download" class="btn-small btn-secondary">Download report (.txt)</a>
+                <button type="button" id="license-usage-clear" class="btn-small btn-secondary">Clear results</button>
+            </div>
+            <div id="license-usage-result"></div>
+        </div>
         </section>
 
         <section class="page-tab-panel page-tab-panel-hidden" data-page-tab-panel="upload">
@@ -1344,6 +1362,8 @@
                         <li><strong>High Admission</strong> root-cause tracing (TAP endpoints report) and
                             <strong>RADIUS Log Analysis</strong> (live window, a bundle, an uploaded file, or
                             pasted text) run from here too.</li>
+                        <li><strong>License Usage</strong> -- every licence's capacity, used count, status and expiry
+                            (eyeExtend modules included), read-only on the EM; Print it or download it as text.</li>
                     </ol>
                 </div>
             </details>
@@ -1419,6 +1439,8 @@
         <div class="card">
             <h3>What's changed <span class="muted">(release history)</span></h3>
             <dl class="changelog">
+                <dt>v1.20.0 <span class="muted">2026-10-19</span></dt>
+                <dd>Live Analyze: new License Usage window -- every licence's capacity and used count (the Console's own figure; in Flexx mode eyeControl and eyeExtend counts are listed per policy), status and expiry, read-only on the EM. Print and Download report (.txt).</dd>
                 <dt>v1.19.2 <span class="muted">2026-10-16</span></dt>
                 <dd>Host Tracked Support Bundle Generator (renamed): a checked host with no plugin data now says so ("Forescout holds no plugin data for &lt;ip&gt; (host record has N fields) -- nothing to debug") instead of a silently empty plugin list.</dd>
                 <dt>v1.19.1 <span class="muted">2026-10-16</span></dt>
@@ -3328,6 +3350,120 @@
                     const open = btn.classList.contains("ip-sections-expand");
                     btn.closest("section.result").querySelectorAll("details.ip-section").forEach(d => { d.open = open; });
                 });
+            });
+        })();
+
+        // Live Analyze tab: License Usage (David, 2026-10-19) -- /api/license_usage, one row per licence:
+        // counted ones first (highest % used), then the ones with no count. Print opens just the report.
+        (function () {
+            const btn = document.getElementById("license-usage-btn");
+            if (!btn) return;
+            const status = document.getElementById("license-usage-status");
+            const out = document.getElementById("license-usage-result");
+            const tools = document.getElementById("license-usage-tools");
+            const esc = s => (s == null ? "" : String(s)).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+            const NOT_COUNTED = "Not counted = no count has come back for that licence on this EM yet; the Console's licence " +
+                "page shows those as \"Loading\". It is not the same as zero.";
+            let last = null;
+            const pct = l => (l.used == null || l.capacity == null || l.capacity <= 0) ? null : Math.round(l.used * 100 / l.capacity);
+            const capText = c => c == null ? "?" : (c < 0 ? "Unlimited" : String(c));
+            const isOver = l => l.used != null && l.capacity != null && l.capacity >= 0 && l.used > l.capacity;
+            const isNear = l => !isOver(l) && pct(l) != null && pct(l) >= 90;
+            function ordered(d) {
+                const name = l => String(l.label || l.name);
+                const counted = d.licences.filter(l => l.used != null).sort((a, b) => (pct(b) || 0) - (pct(a) || 0) || b.used - a.used || name(a).localeCompare(name(b)));
+                return counted.concat(d.licences.filter(l => l.used == null).sort((a, b) => name(a).localeCompare(name(b))));
+            }
+            function summary(d) {
+                const counted = d.licences.filter(l => l.used != null);
+                return (d.mode || "Unknown") + " licensing, checked " + (d.generated || "") + " on the EM (" + d.em + "): " +
+                    d.licences.length + " licence(s), " + counted.length + " counted, " + counted.filter(isOver).length +
+                    " over capacity, " + counted.filter(isNear).length + " at 90% or more, " + (d.licences.length - counted.length) + " not counted.";
+            }
+            function others(l) {
+                const keys = Object.keys(l.extras || {});
+                return keys.length ? "other counters: " + keys.map(k => k + " " + l.extras[k]).join(", ") : "";
+            }
+            function tableHtml(d) {
+                let html = "<table class=\"license-usage-table\"><tr><th>License</th><th>Status</th><th>Type</th><th>Expires</th>" +
+                    "<th>Capacity</th><th>Used</th><th>Used %</th><th>Counted</th></tr>";
+                ordered(d).forEach(l => {
+                    const p = pct(l);
+                    let used = l.used == null ? "<span class=\"muted\">not counted</span>" : "<strong>" + l.used + "</strong>";
+                    if (l.basis) used += "<br><span class=\"muted\">" + esc(l.basis) + "</span>";
+                    (l.by_policy || []).forEach(b => { used += "<br><span class=\"muted\">&bull; " + esc(b.policy) + ": " + b.count + "</span>"; });
+                    if (others(l)) used += "<br><span class=\"muted\">" + esc(others(l)) + "</span>";
+                    html += "<tr class=\"" + (isOver(l) ? "lic-over" : (isNear(l) ? "lic-warn" : "")) + "\"><td><strong>" + esc(l.label || l.name) +
+                        "</strong><br><span class=\"muted\">" + esc(l.name) + "</span></td><td>" +
+                        (l.error ? "<span class=\"case-history-error\">" + esc(l.error) + "</span>" : esc(l.status || l.state || "")) +
+                        "</td><td>" + esc(l.type || l.term || "") + "</td><td>" + esc(l.expires || "") + "</td><td>" + esc(capText(l.capacity)) +
+                        "</td><td>" + used + "</td><td>" + (p == null ? "&mdash;" : p + "%" + (isOver(l) ? " &#9888;" : "")) +
+                        "</td><td>" + esc(l.counted_at || "") + "</td></tr>";
+                });
+                return html + "</table>";
+            }
+            function textReport(d) {
+                const lines = ["License Usage", summary(d), ""];
+                ordered(d).forEach(l => {
+                    const p = pct(l);
+                    lines.push((l.label || l.name) + " [" + l.name + "]");
+                    lines.push("  Status: " + (l.error || l.status || l.state || "") + "   Type: " + (l.type || l.term || "") + "   Expires: " + (l.expires || ""));
+                    lines.push("  Capacity: " + capText(l.capacity) + "   Used: " + (l.used == null ? "not counted" : l.used + (l.basis ? " (" + l.basis + ")" : "")) +
+                        (p == null ? "" : "   " + p + "%" + (isOver(l) ? "  OVER CAPACITY" : "")) + (l.counted_at ? "   Counted: " + l.counted_at : ""));
+                    (l.by_policy || []).forEach(b => lines.push("    - " + b.policy + ": " + b.count));
+                    if (others(l)) lines.push("  " + others(l));
+                    lines.push("");
+                });
+                lines.push(NOT_COUNTED, "", "---- fstool check_license ----", d.check_license || "");
+                return lines.join("\n");
+            }
+            btn.addEventListener("click", () => {
+                btn.disabled = true;
+                status.textContent = "Reading the EM's licences…";
+                out.innerHTML = ""; tools.style.display = "none"; last = null;
+                fetch("/api/license_usage")
+                    .then(r => r.json())
+                    .then(d => {
+                        btn.disabled = false;
+                        if (d.error) { status.textContent = "Failed: " + d.error; return; }
+                        last = d;
+                        status.textContent = summary(d);
+                        out.innerHTML = tableHtml(d) + "<p class=\"hint\">" + esc(NOT_COUNTED) + "</p>" +
+                            "<details><summary class=\"hint\" style=\"cursor:pointer;\">Raw <code>fstool check_license</code> output</summary>" +
+                            "<pre class=\"analyze-output analyze-output-mono\">" + esc(d.check_license || "(no output)") + "</pre></details>";
+                        tools.style.display = "block";
+                    })
+                    .catch(err => { btn.disabled = false; status.textContent = "Failed: " + err; });
+            });
+            document.getElementById("license-usage-print").addEventListener("click", () => {
+                if (!last) return;
+                const w = window.open("", "_blank");
+                if (!w) { window.alert("The browser blocked the print window -- allow pop-ups for this site."); return; }
+                const links = Array.from(document.querySelectorAll("link[rel=stylesheet]")).map(l => l.outerHTML).join("");
+                w.document.write("<!doctype html><html><head><title>License Usage</title>" + links +
+                    "<style>@page{size:landscape;margin:10mm} html,body{background:#fff !important;color:#000 !important;margin:0} " +
+                    ".sheet{padding:6mm} h1{font-size:14pt;margin:0 0 3mm 0} p{font-size:9pt} " +
+                    "table{width:100%;border-collapse:collapse;font-size:8.5pt} th,td{border:1px solid #999;padding:3px 5px;text-align:left;" +
+                    "vertical-align:top;color:#000 !important;background:#fff !important} .muted{color:#444 !important} " +
+                    "tr{-webkit-print-color-adjust:exact;print-color-adjust:exact} .lic-over td{background:#fde2e2 !important} " +
+                    ".lic-warn td{background:#fdf0d8 !important}</style></head><body><div class=\"sheet\"><h1>License Usage</h1><p>" +
+                    esc(summary(last)) + "</p>" + tableHtml(last) + "<p class=\"muted\">" + esc(NOT_COUNTED) + "</p></div></body></html>");
+                w.document.close();
+                w.focus();
+                setTimeout(() => { w.print(); }, 400);
+            });
+            document.getElementById("license-usage-download").addEventListener("click", e => {
+                e.preventDefault();
+                if (!last) return;
+                const blob = new Blob([textReport(last)], { type: "text/plain" });
+                const a = document.createElement("a");
+                a.href = URL.createObjectURL(blob);
+                a.download = "license-usage-" + String(last.generated || "").replace(/[^0-9]+/g, "").slice(0, 12) + ".txt";
+                document.body.appendChild(a); a.click(); a.remove();
+                setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+            });
+            document.getElementById("license-usage-clear").addEventListener("click", () => {
+                out.innerHTML = ""; tools.style.display = "none"; status.textContent = ""; last = null;
             });
         })();
 

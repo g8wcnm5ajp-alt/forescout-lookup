@@ -25,7 +25,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from forescout_client import (
     CASE_REF_RE, COMPANY_NAME_RE, LEVEL_RE, ForescoutClientError, admtap_apply, admtap_preview, admtap_restart, admtap_status,
-    analyze_admission, analyze_tap, arp_list, db_check,
+    analyze_admission, analyze_tap, arp_list, db_check, license_usage,
     cleanup_preview, cleanup_run, cleanup_scan,
     build_techsupport_em, build_techsupport_window_appliance, clear_lookup_debug_log, clear_techsupport_log,
     bundle_roaming, collect_techsupport, correlate_bundles, debug_set_appliance, delete_techsupport_bundle, delete_uploaded_bundle,
@@ -50,7 +50,7 @@ app = Flask(__name__)
 # start.sh), so this is always accurate without needing to remember to
 # update it separately from the version string. Shown next to the page
 # title (David's ask, 2026-09-12) and in the Help tab's own detail table.
-APP_VERSION = "1.19.2"
+APP_VERSION = "1.20.0"
 APP_AUTHOR = "David"
 DEPLOYED_AT = datetime.now(timezone.utc)
 
@@ -2305,6 +2305,16 @@ def api_db_check():
     if report.get("error"):
         return jsonify({"error": report["error"]}), 502
     return jsonify(report)
+
+
+@app.route("/api/license_usage", methods=["GET"])
+def api_license_usage():
+    """Live Analyze tab's License Usage -- read-only on the EM, so a plain GET."""
+    _log_activity("license_usage", username=session.get("username"))
+    try:
+        return jsonify(license_usage())
+    except ForescoutClientError as e:
+        return jsonify({"error": str(e)}), 502
 
 
 @app.route("/api/appliances", methods=["GET"])
