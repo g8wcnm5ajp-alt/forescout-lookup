@@ -425,3 +425,17 @@ tr.row-warn td { background: rgba(192, 57, 43, 0.22); }
 .changelog dt:first-child { margin-top: 0; }
 .changelog dd { margin: 0.1rem 0 0 0; color: var(--text); }
 .changelog dd .muted { font-size: 0.82rem; }
+
+/* Scripts tab (v1.21.0) */
+.scripts-cmd { white-space: pre-wrap; word-break: break-all; max-height: 12rem; }
+.scripts-table td, .scripts-table th { vertical-align: top; }
+.scripts-table tr.scripts-selected td { background: rgba(0, 174, 239, 0.10); }
+.scripts-table tr.scripts-clickable { cursor: pointer; }
+.scripts-table tr.scripts-clickable:hover td { background: rgba(255, 255, 255, 0.04); }
+.scripts-status-running { color: var(--accent); font-weight: 600; }
+.scripts-status-complete { color: var(--wired); font-weight: 600; }
+.scripts-status-failed { color: var(--err); font-weight: 600; }
+.scripts-status-killed { color: var(--both); font-weight: 600; }
+.scripts-arg { display: block; margin-bottom: 0.45rem; font-size: 0.88rem; color: var(--muted); }
+.scripts-arg input[type="text"] { width: 100%; box-sizing: border-box; margin-top: 0.2rem; }
+.scripts-arg .scripts-arg-help { display: block; font-size: 0.78rem; margin-top: 0.15rem; }

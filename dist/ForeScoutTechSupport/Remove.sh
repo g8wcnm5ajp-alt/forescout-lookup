@@ -84,6 +84,13 @@ if [ "$PURGE" -eq 1 ]; then
     fi
     # the wrapper's own scratch: per-host identity cache written by IP Lookup (v1.5.5)
     rm -rf "$(dirname "$WEBAPP_QUERY_WRAPPER")/alias-cache"
+    # Scripts tab (v1.21.0): loaded packages, their run records and the trusted signer keys
+    for d in packs pack-signers; do
+        if [ -d "$(dirname "$WEBAPP_QUERY_WRAPPER")/$d" ]; then
+            rm -rf "$(dirname "$WEBAPP_QUERY_WRAPPER")/$d"
+            echo "Removed $(dirname "$WEBAPP_QUERY_WRAPPER")/$d"
+        fi
+    done
     # the bundled portable Python runtime Deploy.sh unpacks on an EM without python3 (v1.17.0)
     if [ -d "$(dirname "$WEBAPP_QUERY_WRAPPER")/python" ]; then
         rm -rf "$(dirname "$WEBAPP_QUERY_WRAPPER")/python"

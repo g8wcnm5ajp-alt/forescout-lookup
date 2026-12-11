@@ -35,6 +35,8 @@ from forescout_client import (
     tail_techsupport_log, trace_defaults, trace_list, trace_set, upload_bundle, valid_cidr, valid_ip,
     upload_bundle_part, finish_bundle_parts, abort_bundle_parts,
     valid_target,
+    upload_pack, list_packs, pack_info, delete_pack, pack_preview, pack_run, pack_status, pack_kill, pack_runs,
+    pack_output, pack_collect,
 )
 
 app = Flask(__name__)
@@ -50,7 +52,7 @@ app = Flask(__name__)
 # start.sh), so this is always accurate without needing to remember to
 # update it separately from the version string. Shown next to the page
 # title (David's ask, 2026-09-12) and in the Help tab's own detail table.
-APP_VERSION = "1.20.0"
+APP_VERSION = "1.21.0"
 APP_AUTHOR = "David"
 DEPLOYED_AT = datetime.now(timezone.utc)
 
@@ -3893,6 +3895,195 @@ LOG_SECTIONS = {
     "case_history": {"paths": [CASE_LOG_PATH], "lock": None},
     "activity_log": {"paths": [ACTIVITY_LOG_PATH], "lock": None},
 }
+
+
+# ---- Scripts tab (David, 2026-12-11): signed script packages, loaded through the browser and run on
+# the EM or an appliance. The EM-side wrapper is the gate (signature verified at upload and again before
+# every run); this side adds the login, the CSRF check, the preview-then-run id and the activity log.
+_script_previews = {}
+_script_lock = threading.Lock()
+SCRIPT_PREVIEW_TTL = 900
+
+
+def _script_expire_locked():
+    now = time.time()
+    for pid in [p for p, v in _script_previews.items() if now - v["created"] > SCRIPT_PREVIEW_TTL]:
+        del _script_previews[pid]
+
+
+def _script_args_from_form():
+    try:
+        values = json.loads(request.form.get("values") or "{}")
+    except ValueError:
+        values = None
+    if not isinstance(values, dict):
+        return None, None, "Argument values are malformed."
+    return values, request.form.get("extra") or "", None
+
+
+@app.route("/scripts/upload", methods=["POST"])
+def scripts_upload_route():
+    """A signed package zip straight through to the EM, which refuses it unless the signature verifies
+    against a trusted signer and every file matches. Nothing is executed here."""
+    if not _check_csrf():
+        return jsonify({"error": "Session expired -- please refresh and try again."}), 403
+    f = request.files.get("pack")
+    if f is None or not f.filename:
+        return jsonify({"error": "Choose a package .zip first."}), 400
+    filename = os.path.basename(f.filename)
+    try:
+        result = upload_pack(filename, f.stream, session.get("username"))
+    except ForescoutClientError as e:
+        _log_activity("script_pack_refused", username=session.get("username"), filename=filename, error=str(e))
+        return jsonify({"error": str(e)}), 400
+    pack = result.get("pack") or {}
+    _log_activity("script_pack_loaded", username=session.get("username"), filename=filename, name=pack.get("name"),
+                  signer=pack.get("signer"), zip_sha256=pack.get("zip_sha256"))
+    return jsonify(result)
+
+
+@app.route("/api/scripts/packs", methods=["GET"])
+def api_scripts_packs():
+    try:
+        return jsonify(list_packs())
+    except ForescoutClientError as e:
+        return jsonify({"error": str(e)}), 502
+
+
+@app.route("/api/scripts/pack/<name>", methods=["GET"])
+def api_scripts_pack(name):
+    try:
+        return jsonify(pack_info(name))
+    except ForescoutClientError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/scripts/delete", methods=["POST"])
+def scripts_delete_route():
+    if not _check_csrf():
+        return jsonify({"error": "Session expired -- please refresh and try again."}), 403
+    name = (request.form.get("name") or "").strip()
+    try:
+        result = delete_pack(name)
+    except ForescoutClientError as e:
+        return jsonify({"error": str(e)}), 400
+    _log_activity("script_pack_deleted", username=session.get("username"), name=name)
+    return jsonify(result)
+
+
+@app.route("/scripts/preview", methods=["POST"])
+def scripts_preview_route():
+    """Read-only: the EM re-verifies the package and returns the exact command line + a digest. Parked
+    under a single-use preview id; /scripts/run only accepts that id."""
+    if not _check_csrf():
+        return jsonify({"error": "Session expired -- please refresh and try again."}), 403
+    name = (request.form.get("name") or "").strip()
+    target = (request.form.get("target") or "").strip()
+    values, extra, err = _script_args_from_form()
+    if err:
+        return jsonify({"error": err}), 400
+    try:
+        data = pack_preview(name, target, values, extra)
+    except ForescoutClientError as e:
+        return jsonify({"error": str(e)}), 400
+    preview_id = secrets.token_hex(16)
+    with _script_lock:
+        _script_expire_locked()
+        _script_previews[preview_id] = {"created": time.time(), "name": name, "target": target, "values": values,
+                                        "extra": extra, "digest": data["digest"], "command": data["command"]}
+    _log_activity("script_preview", username=session.get("username"), name=name, target=target, command=data["command"])
+    return jsonify(dict(data, preview_id=preview_id, expires_in=SCRIPT_PREVIEW_TTL))
+
+
+@app.route("/scripts/run", methods=["POST"])
+def scripts_run_route():
+    if not _check_csrf():
+        return jsonify({"error": "Session expired -- please refresh and try again."}), 403
+    if request.form.get("confirm") != "yes":
+        return jsonify({"error": "Tick the go-ahead box first."}), 400
+    with _script_lock:
+        _script_expire_locked()
+        preview = _script_previews.pop(request.form.get("preview_id", ""), None)
+    if preview is None:
+        return jsonify({"error": "That preview has expired or was already used -- preview the command again."}), 400
+    try:
+        result = pack_run(preview["name"], preview["target"], preview["digest"], session.get("username"),
+                          preview["values"], preview["extra"])
+    except ForescoutClientError as e:
+        _log_activity("script_run_refused", username=session.get("username"), name=preview["name"],
+                      target=preview["target"], command=preview["command"], error=str(e))
+        return jsonify({"error": str(e)}), 400
+    _log_activity("script_run", username=session.get("username"), name=preview["name"], target=preview["target"],
+                  command=preview["command"], run_id=result.get("run_id"))
+    return jsonify(result)
+
+
+@app.route("/api/scripts/run/<name>/<run_id>", methods=["GET"])
+def api_scripts_run(name, run_id):
+    try:
+        return jsonify(pack_status(name, run_id))
+    except ForescoutClientError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/scripts/kill", methods=["POST"])
+def scripts_kill_route():
+    if not _check_csrf():
+        return jsonify({"error": "Session expired -- please refresh and try again."}), 403
+    name = (request.form.get("name") or "").strip()
+    run_id = (request.form.get("run_id") or "").strip()
+    try:
+        result = pack_kill(name, run_id)
+    except ForescoutClientError as e:
+        return jsonify({"error": str(e)}), 400
+    _log_activity("script_run_killed", username=session.get("username"), name=name, run_id=run_id)
+    return jsonify(result)
+
+
+@app.route("/api/scripts/runs", methods=["GET"])
+def api_scripts_runs():
+    try:
+        return jsonify(pack_runs())
+    except ForescoutClientError as e:
+        return jsonify({"error": str(e)}), 502
+
+
+@app.route("/scripts/output/<name>/<run_id>", methods=["GET"])
+def scripts_output_route(name, run_id):
+    """The run's full output as a .txt download (the tab's pane shows only the last 400 KB)."""
+    try:
+        data = pack_output(name, run_id)
+    except ForescoutClientError as e:
+        return str(e), 400
+    text = data.get("text") or ""
+    if data.get("truncated"):
+        text += "\n[output truncated at 5 MB]\n"
+    return Response(text, mimetype="text/plain; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{name}-{run_id}-output.txt"'})
+
+
+@app.route("/scripts/collect/<name>/<run_id>", methods=["GET"])
+def scripts_collect_route(name, run_id):
+    """Zip of the files the package's manifest lists under outputs, as they stand on the run's box."""
+    try:
+        proc = pack_collect(name, run_id)
+    except ForescoutClientError as e:
+        return str(e), 400
+
+    def generate():
+        try:
+            while True:
+                chunk = proc.stdout.read(262144)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            proc.stdout.close()
+            proc.wait()
+
+    _log_activity("script_outputs_downloaded", username=session.get("username"), name=name, run_id=run_id)
+    return Response(generate(), mimetype="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{name}-{run_id}-outputs.zip"'})
 
 
 def _reset_log_file(path):

@@ -39,6 +39,7 @@
             <button type="button" class="page-tab-btn" data-page-tab-target="templates">Templates</button>
             <button type="button" class="page-tab-btn" data-page-tab-target="cleanup">Clean Up</button>
             <button type="button" class="page-tab-btn" data-page-tab-target="admission">Admission Rate</button>
+            <button type="button" class="page-tab-btn" data-page-tab-target="scripts">Scripts</button>
             <button type="button" class="page-tab-btn" data-page-tab-target="help">Help</button>
         </div>
 
@@ -556,6 +557,90 @@
                 <span class="hint" id="admission-restart-status" style="margin:0"></span>
             </div>
         </div>
+        </div>
+        </section>
+
+        <section class="page-tab-panel page-tab-panel-hidden" data-page-tab-panel="scripts">
+        <div class="card no-print" id="scripts-load-card">
+            <h3>Load a signed script package <span class="muted">(.zip, signed with <code>pack-sign.py</code>)</span></h3>
+            <p class="hint">A package is a zip of one or more script files with an optional <code>manifest.json</code>
+                (name, entry file, where it may run, arguments, output files), plus <code>MANIFEST.sha256</code> and its
+                signature. <strong>Only a package signed by a key the EM trusts is accepted.</strong> The signature,
+                every file hash and the manifest are checked on the EM when the zip is loaded and again before every run;
+                an unsigned, unknown-signer or altered package is refused and nothing from it is kept. Trusted signers:
+                <span id="scripts-signers" class="muted">loading…</span></p>
+            <form id="scripts-upload-form" class="inline-form" style="display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap;">
+                <input type="file" id="scripts-upload-file" accept=".zip,application/zip">
+                <button type="submit" id="scripts-upload-btn">Load package</button>
+                <span class="hint" id="scripts-upload-status" style="margin-top:0;"></span>
+            </form>
+        </div>
+
+        <div class="card no-print" id="scripts-packs-card">
+            <h3>Loaded packages <span class="muted" id="scripts-packs-count"></span></h3>
+            <div id="scripts-packs-list"><p class="hint">Loading…</p></div>
+        </div>
+
+        <div class="card no-print" id="scripts-run-card" style="display:none;">
+            <h3>Run <span id="scripts-run-title"></span> <span class="muted" id="scripts-run-subtitle"></span></h3>
+            <p class="hint" id="scripts-run-desc"></p>
+            <div class="analyze-columns">
+                <div class="analyze-col">
+                    <h4>1. Target</h4>
+                    <p class="hint" id="scripts-target-status" style="margin-top:0;">Loading appliances…</p>
+                    <select id="scripts-target-select" style="width:100%;"></select>
+                </div>
+                <div class="analyze-col" style="flex:2 1 320px;">
+                    <h4>2. Arguments</h4>
+                    <div id="scripts-args"></div>
+                    <label class="tree-filter-toggle" id="scripts-extra-wrap" style="display:block; margin-top:0.4rem;">Extra arguments <span class="muted">(optional, shell-split: quote values with spaces)</span>
+                        <input type="text" id="scripts-extra" style="width:100%; box-sizing:border-box; margin-top:0.2rem;" autocomplete="off">
+                    </label>
+                </div>
+                <div class="analyze-col">
+                    <h4>3. Preview, then run</h4>
+                    <div class="tree-filter-row">
+                        <button type="button" id="scripts-preview-btn">Preview command</button>
+                    </div>
+                    <p class="hint" id="scripts-preview-status" style="margin-top:0;"></p>
+                </div>
+            </div>
+            <div id="scripts-preview" style="display:none;">
+                <hr class="analyze-hr">
+                <p class="hint" style="margin-top:0;">This exact command will run <strong>as root</strong> on <strong id="scripts-preview-target"></strong>
+                    in <code id="scripts-preview-dir"></code>, killed after <span id="scripts-preview-timeout"></span>.
+                    Package signed by <code id="scripts-preview-signer"></code>.</p>
+                <pre class="analyze-output analyze-output-mono scripts-cmd" id="scripts-preview-cmd"></pre>
+                <div class="tree-filter-row">
+                    <label class="tree-filter-toggle"><input type="checkbox" id="scripts-confirm"> I have read the command and want it run</label>
+                    <button type="button" id="scripts-run-btn" class="btn-gold">Run</button>
+                    <span class="hint" id="scripts-run-status" style="margin-top:0;"></span>
+                </div>
+            </div>
+            <details id="scripts-entry-details" style="margin-top:0.6rem;">
+                <summary class="hint" style="cursor:pointer;">Show the entry script's text (<span id="scripts-entry-name"></span>)</summary>
+                <pre class="analyze-output analyze-output-mono" id="scripts-entry-text"></pre>
+            </details>
+        </div>
+
+        <div class="card no-print" id="scripts-output-card" style="display:none;">
+            <h3>Run output <span class="muted" id="scripts-output-title"></span></h3>
+            <div class="tree-filter-row">
+                <span id="scripts-output-status" class="hint" style="margin-top:0;"></span>
+            </div>
+            <div class="tree-filter-row" id="scripts-output-tools">
+                <button type="button" id="scripts-kill-btn" class="btn-small btn-secondary">Kill</button>
+                <a href="#" id="scripts-output-download" class="btn-small btn-secondary">Download full output (.txt)</a>
+                <a href="#" id="scripts-collect-download" class="btn-small btn-secondary" style="display:none;">Download collected files (.zip)</a>
+                <button type="button" id="scripts-output-clear" class="btn-small btn-secondary">Clear</button>
+            </div>
+            <pre class="analyze-output analyze-output-mono" id="scripts-output"></pre>
+        </div>
+
+        <div class="card no-print" id="scripts-runs-card">
+            <h3>Recent runs <span class="muted">(every package, newest first)</span>
+                <button type="button" id="scripts-runs-refresh" class="btn-small btn-secondary" style="margin-left:0.6rem;">Refresh</button></h3>
+            <div id="scripts-runs-list"><p class="hint">Loading…</p></div>
         </div>
         </section>
 
@@ -1421,6 +1506,40 @@
             </details>
 
             <details class="guide-section">
+                <summary>Scripts</summary>
+                <div class="guide-body">
+                    <p class="guide-use">Load a signed script package and run it on the EM or an appliance, with the
+                        output live in the browser -- for one-off diagnostic scripts (a capture, a data pull) that
+                        are not part of this app.</p>
+                    <ol>
+                        <li><strong>Load package</strong>: choose the <code>.zip</code>. The EM checks it before keeping
+                            anything: the signature over <code>MANIFEST.sha256</code> must verify against a public key in
+                            <code>/root/scripts/webapp-query/pack-signers/</code> (installed by <code>Deploy.sh</code>; more can
+                            be added there by root), every file must match its signed hash, and no unsigned file may be
+                            present. An unsigned or altered zip is refused with the reason.</li>
+                        <li>Pick the package in <strong>Loaded packages</strong>. Choose the <strong>target</strong> (the
+                            manifest says whether it runs on the EM, an appliance or either), fill in the
+                            <strong>arguments</strong> the manifest defines, add extra arguments if the package allows
+                            them, and read the entry script's text if you want to.</li>
+                        <li><strong>Preview command</strong> shows the exact command line, the box, the directory and the
+                            timeout. Tick the box and press <strong>Run</strong>: the EM verifies the package again and
+                            refuses anything that is not the previewed command. The run is detached on the box, so it
+                            survives this app restarting; the pane polls its output. <strong>Kill</strong> stops it.</li>
+                        <li><strong>Download full output</strong> saves everything the script printed;
+                            <strong>Download collected files</strong> zips the paths the manifest lists under
+                            <code>outputs</code> (for example a capture directory) as they stand on that box.</li>
+                        <li><strong>Recent runs</strong> lists every run with its status and exit code; click one to
+                            reopen its output.</li>
+                    </ol>
+                    <p class="hint">Making a package: <code>pack-sign.py keygen --out DIR</code> once (the private key stays
+                        with you, the public <code>.pem</code> goes into the app package's <code>pack-signers/</code> or onto
+                        the EM), then <code>pack-sign.py sign FOLDER --key private.pem</code>. The script and
+                        the manifest keys are documented at the top of <code>pack-sign.py</code>. Every load, preview,
+                        run and kill is in this app's activity log and in <code>scripts-audit.log</code> next to the
+                        wrapper on the EM.</p>
+                </div>
+            </details>
+            <details class="guide-section">
                 <summary>Admin pages (Setup, Certificate, password)</summary>
                 <div class="guide-body">
                     <p class="guide-use">Reached from the links in the top bar.</p>
@@ -1439,6 +1558,8 @@
         <div class="card">
             <h3>What's changed <span class="muted">(release history)</span></h3>
             <dl class="changelog">
+                <dt>v1.21.0 <span class="muted">2026-12-11</span></dt>
+                <dd>New Scripts tab: load a signed script package (.zip) and run it on the EM or an appliance with the output live in the browser, kill, full-output and collected-files downloads, run history. Only packages signed by a key installed in the EM's <code>pack-signers/</code> are accepted; the signature and every file hash are checked at load and again before every run. Preview-then-confirm with a digest, as on Clean Up. <code>pack-sign.py</code> (in the package) makes the signing key and signs packages.</dd>
                 <dt>v1.20.0 <span class="muted">2026-10-19</span></dt>
                 <dd>Live Analyze: new License Usage window -- every licence's capacity and used count (the Console's own figure; in Flexx mode eyeControl and eyeExtend counts are listed per policy), status and expiry, read-only on the EM. Print and Download report (.txt).</dd>
                 <dt>v1.19.2 <span class="muted">2026-10-16</span></dt>
@@ -6196,6 +6317,306 @@
                     });
             }
             generateBtn.addEventListener("click", runGenerate);
+        })();
+    </script>
+
+    <script>
+        // Scripts tab (David, 2026-12-11): signed script packages. Load -> pick -> target + arguments ->
+        // Preview command (EM returns the exact argv + digest, parked under a one-use preview id) -> tick +
+        // Run -> poll /api/scripts/run/<name>/<id> every 3 s for the output tail. The EM verifies the package's
+        // signature on load and again on preview and run; this side only shows what it says.
+        (function () {
+            const loadForm = document.getElementById("scripts-upload-form");
+            if (!loadForm) return;
+            const esc = s => (s == null ? "" : String(s)).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+            const fmtTime = epoch => epoch ? new Date(epoch * 1000).toISOString().replace("T", " ").slice(0, 19) + " UTC" : "";
+            const fmtDur = s => { s = Math.max(0, Math.round(s || 0)); return s < 60 ? s + " s" : (s < 3600 ? Math.floor(s / 60) + "m " + (s % 60) + "s" : Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m"); };
+            const fmtBytes = n => n < 1024 ? n + " B" : (n < 1048576 ? (n / 1024).toFixed(1) + " KB" : (n / 1048576).toFixed(1) + " MB");
+            const statusClass = st => "scripts-status-" + (["running", "complete", "failed", "killed"].indexOf(st) >= 0 ? st : "failed");
+            const post = (url, fd) => fetch(url, { method: "POST", body: fd }).then(r => r.json());
+
+            const uploadFile = document.getElementById("scripts-upload-file");
+            const uploadBtn = document.getElementById("scripts-upload-btn");
+            const uploadStatus = document.getElementById("scripts-upload-status");
+            const signersEl = document.getElementById("scripts-signers");
+            const packsList = document.getElementById("scripts-packs-list");
+            const packsCount = document.getElementById("scripts-packs-count");
+            const runCard = document.getElementById("scripts-run-card");
+            const targetSelect = document.getElementById("scripts-target-select");
+            const targetStatus = document.getElementById("scripts-target-status");
+            const argsEl = document.getElementById("scripts-args");
+            const extraWrap = document.getElementById("scripts-extra-wrap");
+            const extraInput = document.getElementById("scripts-extra");
+            const previewBtn = document.getElementById("scripts-preview-btn");
+            const previewStatus = document.getElementById("scripts-preview-status");
+            const previewBox = document.getElementById("scripts-preview");
+            const confirmBox = document.getElementById("scripts-confirm");
+            const runBtn = document.getElementById("scripts-run-btn");
+            const runStatus = document.getElementById("scripts-run-status");
+            const outputCard = document.getElementById("scripts-output-card");
+            const outputEl = document.getElementById("scripts-output");
+            const outputStatus = document.getElementById("scripts-output-status");
+            const outputTitle = document.getElementById("scripts-output-title");
+            const killBtn = document.getElementById("scripts-kill-btn");
+            const outputDownload = document.getElementById("scripts-output-download");
+            const collectDownload = document.getElementById("scripts-collect-download");
+            const runsList = document.getElementById("scripts-runs-list");
+
+            let packs = [], appliances = null, selected = null, preview = null, watching = null, pollTimer = null;
+
+            function loadPacks() {
+                return fetch("/api/scripts/packs").then(r => r.json()).then(d => {
+                    if (d.error) { packsList.innerHTML = "<p class=\"error\">" + esc(d.error) + "</p>"; return; }
+                    packs = d.packs || [];
+                    signersEl.innerHTML = (d.signers || []).length
+                        ? d.signers.map(s => "<code>" + esc(s.file) + "</code> (" + esc((s.fingerprint || "?").slice(0, 16)) + "…)").join(", ") + " in <code>" + esc(d.signers_dir) + "</code>"
+                        : "<span class=\"error\">none installed in " + esc(d.signers_dir) + " -- no package can be loaded until a public key is placed there (Deploy.sh does this)</span>";
+                    renderPacks();
+                }).catch(err => { packsList.innerHTML = "<p class=\"error\">Could not list the packages: " + esc(err) + "</p>"; });
+            }
+
+            function renderPacks() {
+                packsCount.textContent = packs.length ? "(" + packs.length + ")" : "";
+                if (!packs.length) { packsList.innerHTML = "<p class=\"hint\">No packages loaded yet.</p>"; return; }
+                let html = "<table class=\"scripts-table\"><tr><th>Package</th><th>Version</th><th>Entry</th><th>Runs on</th><th>Signed by</th><th>Loaded</th><th></th></tr>";
+                packs.forEach(p => {
+                    html += "<tr class=\"scripts-clickable" + (selected && selected.name === p.name ? " scripts-selected" : "") + "\" data-pack=\"" + esc(p.name) + "\">" +
+                        "<td><strong>" + esc(p.name) + "</strong>" + (p.description ? "<br><span class=\"muted\">" + esc(p.description) + "</span>" : "") + "</td>" +
+                        "<td>" + esc(p.version || "") + "</td><td><code>" + esc(p.interpreter) + " " + esc(p.entry) + "</code><br><span class=\"muted\">" + (p.files || []).length + " file(s), zip " + fmtBytes(p.zip_size || 0) + "</span></td>" +
+                        "<td>" + esc(p.runs_on === "any" ? "EM or appliance" : (p.runs_on === "em" ? "EM only" : "appliance only")) + "</td>" +
+                        "<td><code>" + esc(p.signer) + "</code><br><span class=\"muted\">" + esc((p.signer_fingerprint || "?").slice(0, 16)) + "…</span></td>" +
+                        "<td>" + esc(fmtTime(p.uploaded_at)) + "<br><span class=\"muted\">by " + esc(p.uploaded_by) + "</span></td>" +
+                        "<td><button type=\"button\" class=\"btn-small scripts-select-btn\" data-pack=\"" + esc(p.name) + "\">Select</button> " +
+                        "<button type=\"button\" class=\"btn-small btn-secondary scripts-delete-btn\" data-pack=\"" + esc(p.name) + "\">Delete</button></td></tr>";
+                });
+                packsList.innerHTML = html + "</table>";
+                packsList.querySelectorAll(".scripts-select-btn, tr.scripts-clickable td:not(:last-child)").forEach(el => {
+                    el.addEventListener("click", e => { selectPack(el.closest("tr").dataset.pack); });
+                });
+                packsList.querySelectorAll(".scripts-delete-btn").forEach(btn => btn.addEventListener("click", e => {
+                    e.stopPropagation();
+                    const name = btn.dataset.pack;
+                    if (!window.confirm("Delete the loaded package '" + name + "' from the EM? Its run history is kept.")) return;
+                    const fd = new URLSearchParams(); fd.set("csrf_token", CSRF_TOKEN); fd.set("name", name);
+                    post("/scripts/delete", fd).then(d => {
+                        if (d.error) { window.alert(d.error); return; }
+                        if (selected && selected.name === name) { selected = null; runCard.style.display = "none"; }
+                        loadPacks();
+                    }).catch(err => window.alert("Delete failed: " + err));
+                }));
+            }
+
+            function loadAppliances() {
+                return fetch("/api/appliances").then(r => r.json()).then(d => {
+                    appliances = d.appliances || [];
+                    fillTargets();
+                }).catch(err => { targetStatus.textContent = "Could not list the appliances: " + err; });
+            }
+
+            function fillTargets() {
+                if (!selected || appliances === null) return;
+                const allowEm = selected.runs_on !== "appliance", allowApp = selected.runs_on !== "em";
+                targetSelect.innerHTML = "";
+                let n = 0;
+                appliances.forEach(a => {
+                    if (a.is_em && !allowEm) return;
+                    if (!a.is_em && !allowApp) return;
+                    const o = document.createElement("option");
+                    o.value = a.address;
+                    o.textContent = a.address + (a.is_em ? " (EM)" : (a.online ? "" : " (offline)"));
+                    o.disabled = !a.is_em && !a.online;
+                    targetSelect.appendChild(o); n++;
+                });
+                targetStatus.textContent = n ? "The manifest allows: " + (selected.runs_on === "any" ? "the EM or an appliance." : (selected.runs_on === "em" ? "the EM only." : "a managed appliance only.")) : "No target this package may run on is available.";
+            }
+
+            function selectPack(name) {
+                const p = packs.find(x => x.name === name);
+                if (!p) return;
+                selected = p; preview = null;
+                renderPacks();
+                runCard.style.display = "block";
+                document.getElementById("scripts-run-title").textContent = p.name;
+                document.getElementById("scripts-run-subtitle").textContent = (p.version ? "version " + p.version + " -- " : "") + p.interpreter + " " + p.entry;
+                document.getElementById("scripts-run-desc").textContent = p.description || "";
+                argsEl.innerHTML = (p.args || []).length ? "" : "<p class=\"hint\" style=\"margin-top:0;\">This package defines no named arguments.</p>";
+                (p.args || []).forEach(a => {
+                    const lab = document.createElement("label");
+                    lab.className = "scripts-arg";
+                    lab.innerHTML = esc(a.label) + (a.required ? " <span class=\"error\">*</span>" : "") + (a.flag ? " <code>" + esc(a.flag) + "</code>" : "") +
+                        "<input type=\"text\" data-arg=\"" + esc(a.name) + "\" value=\"" + esc(a.default || "") + "\" autocomplete=\"off\">" +
+                        (a.help ? "<span class=\"scripts-arg-help\">" + esc(a.help) + "</span>" : "");
+                    argsEl.appendChild(lab);
+                });
+                extraWrap.style.display = p.allow_extra_args ? "block" : "none";
+                extraInput.value = "";
+                previewBox.style.display = "none"; previewStatus.textContent = ""; confirmBox.checked = false;
+                document.getElementById("scripts-entry-name").textContent = p.entry;
+                document.getElementById("scripts-entry-text").textContent = "Loading…";
+                document.getElementById("scripts-entry-details").open = false;
+                fetch("/api/scripts/pack/" + encodeURIComponent(p.name)).then(r => r.json()).then(d => {
+                    const t = document.getElementById("scripts-entry-text");
+                    if (d.error) { t.textContent = "Could not read the package: " + d.error; return; }
+                    const info = d.pack || {};
+                    t.textContent = (info.entry_text || "") + (info.entry_truncated ? "\n[... cut at 200 KB]" : "");
+                    if (info.verified === false) previewStatus.innerHTML = "<span class=\"error\">This package no longer verifies on the EM: " + esc(info.verify_error) + " -- load it again.</span>";
+                }).catch(() => {});
+                fillTargets();
+                runCard.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+
+            function collectValues() {
+                const values = {};
+                argsEl.querySelectorAll("input[data-arg]").forEach(i => { values[i.dataset.arg] = i.value; });
+                return values;
+            }
+
+            previewBtn.addEventListener("click", () => {
+                if (!selected) return;
+                const target = targetSelect.value;
+                if (!target) { window.alert("Pick a target first."); return; }
+                const fd = new URLSearchParams();
+                fd.set("csrf_token", CSRF_TOKEN); fd.set("name", selected.name); fd.set("target", target);
+                fd.set("values", JSON.stringify(collectValues())); fd.set("extra", extraInput.value || "");
+                previewBtn.disabled = true; previewStatus.textContent = "Asking the EM to verify the package and build the command…";
+                previewBox.style.display = "none"; confirmBox.checked = false; preview = null;
+                post("/scripts/preview", fd).then(d => {
+                    previewBtn.disabled = false;
+                    if (d.error) { previewStatus.innerHTML = "<span class=\"error\">" + esc(d.error) + "</span>"; return; }
+                    preview = d;
+                    previewStatus.textContent = "Package verified (signed by " + d.signer + "). Preview valid for " + Math.round(d.expires_in / 60) + " minutes.";
+                    document.getElementById("scripts-preview-target").textContent = d.target + (d.is_em ? " (the EM)" : " (appliance)");
+                    document.getElementById("scripts-preview-dir").textContent = d.runs_in;
+                    document.getElementById("scripts-preview-timeout").textContent = fmtDur(d.timeout_seconds);
+                    document.getElementById("scripts-preview-signer").textContent = d.signer + " (" + String(d.signer_fingerprint || "").slice(0, 16) + "…)";
+                    document.getElementById("scripts-preview-cmd").textContent = d.command;
+                    runStatus.textContent = "";
+                    previewBox.style.display = "block";
+                }).catch(err => { previewBtn.disabled = false; previewStatus.innerHTML = "<span class=\"error\">Preview failed: " + esc(err) + "</span>"; });
+            });
+
+            runBtn.addEventListener("click", () => {
+                if (!preview) { window.alert("Preview the command first."); return; }
+                if (!confirmBox.checked) { window.alert("Tick the box to confirm you have read the command."); return; }
+                const fd = new URLSearchParams();
+                fd.set("csrf_token", CSRF_TOKEN); fd.set("preview_id", preview.preview_id); fd.set("confirm", "yes");
+                runBtn.disabled = true; runStatus.textContent = "Starting…";
+                post("/scripts/run", fd).then(d => {
+                    runBtn.disabled = false;
+                    if (d.error) { runStatus.innerHTML = "<span class=\"error\">" + esc(d.error) + "</span>"; preview = null; previewBox.style.display = "none"; previewStatus.textContent = "Preview again."; return; }
+                    runStatus.textContent = "Started run " + d.run_id + ".";
+                    preview = null; previewBox.style.display = "none"; confirmBox.checked = false; previewStatus.textContent = "";
+                    watch(d.status.pack, d.run_id);
+                    loadRuns();
+                }).catch(err => { runBtn.disabled = false; runStatus.innerHTML = "<span class=\"error\">Start failed: " + esc(err) + "</span>"; });
+            });
+
+            function showRun(run) {
+                outputCard.style.display = "block";
+                outputTitle.textContent = run.pack + " on " + run.target + " -- run " + run.id;
+                const st = run.status;
+                let line = "<span class=\"" + statusClass(st) + "\">" + esc(st.toUpperCase()) + "</span>" +
+                    (run.rc != null ? ", exit code " + run.rc : "") + (run.detail ? " (" + esc(run.detail) + ")" : "") +
+                    " -- started " + esc(fmtTime(run.started_at)) + " by " + esc(run.started_by) +
+                    (st === "running" ? ", " + fmtDur(run.elapsed) + " so far" : ", took " + fmtDur((run.finished_at || 0) - run.started_at)) +
+                    "<br><code>" + esc(run.command) + "</code>";
+                outputStatus.innerHTML = line;
+                outputEl.textContent = run.output || (st === "running" ? "(no output yet)" : "(no output)");
+                outputEl.scrollTop = outputEl.scrollHeight;
+                killBtn.style.display = st === "running" ? "" : "none";
+                outputDownload.href = "/scripts/output/" + encodeURIComponent(run.pack) + "/" + encodeURIComponent(run.id);
+                collectDownload.style.display = (run.outputs || []).length ? "" : "none";
+                collectDownload.href = "/scripts/collect/" + encodeURIComponent(run.pack) + "/" + encodeURIComponent(run.id);
+                collectDownload.title = (run.outputs || []).join(", ");
+            }
+
+            function watch(name, runId) {
+                if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+                watching = { name: name, id: runId };
+                outputCard.style.display = "block";
+                outputStatus.textContent = "Loading run " + runId + "…";
+                outputEl.textContent = "";
+                poll();
+            }
+
+            function poll() {
+                if (!watching) return;
+                const w = watching;
+                fetch("/api/scripts/run/" + encodeURIComponent(w.name) + "/" + encodeURIComponent(w.id)).then(r => r.json()).then(d => {
+                    if (!watching || watching.id !== w.id) return;
+                    if (d.error) { outputStatus.innerHTML = "<span class=\"error\">" + esc(d.error) + "</span>"; return; }
+                    showRun(d.run);
+                    if (d.run.status === "running") pollTimer = setTimeout(poll, 3000);
+                    else loadRuns();
+                }).catch(() => { if (watching && watching.id === w.id) pollTimer = setTimeout(poll, 5000); });
+            }
+
+            killBtn.addEventListener("click", () => {
+                if (!watching) return;
+                if (!window.confirm("Kill run " + watching.id + "? The script's process group gets SIGTERM, then SIGKILL after 3 s.")) return;
+                const fd = new URLSearchParams();
+                fd.set("csrf_token", CSRF_TOKEN); fd.set("name", watching.name); fd.set("run_id", watching.id);
+                killBtn.disabled = true;
+                post("/scripts/kill", fd).then(d => {
+                    killBtn.disabled = false;
+                    if (d.error) { window.alert(d.error); return; }
+                    showRun(d.run); loadRuns();
+                }).catch(err => { killBtn.disabled = false; window.alert("Kill failed: " + err); });
+            });
+            document.getElementById("scripts-output-clear").addEventListener("click", () => {
+                if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+                watching = null; outputCard.style.display = "none"; outputEl.textContent = "";
+            });
+
+            function loadRuns() {
+                return fetch("/api/scripts/runs").then(r => r.json()).then(d => {
+                    if (d.error) { runsList.innerHTML = "<p class=\"error\">" + esc(d.error) + "</p>"; return; }
+                    const runs = d.runs || [];
+                    if (!runs.length) { runsList.innerHTML = "<p class=\"hint\">No runs yet.</p>"; return; }
+                    let html = "<table class=\"scripts-table\"><tr><th>Package</th><th>Target</th><th>Command</th><th>Started</th><th>By</th><th>Duration</th><th>Status</th></tr>";
+                    runs.forEach(r => {
+                        html += "<tr class=\"scripts-clickable\" data-pack=\"" + esc(r.pack) + "\" data-run=\"" + esc(r.id) + "\"><td>" + esc(r.pack) + "</td><td>" + esc(r.target) + "</td>" +
+                            "<td><code>" + esc(r.command.length > 90 ? r.command.slice(0, 89) + "…" : r.command) + "</code></td>" +
+                            "<td>" + esc(fmtTime(r.started_at)) + "</td><td>" + esc(r.started_by) + "</td>" +
+                            "<td>" + (r.status === "running" ? fmtDur(Math.floor(Date.now() / 1000) - r.started_at) + " so far" : fmtDur((r.finished_at || 0) - r.started_at)) + "</td>" +
+                            "<td><span class=\"" + statusClass(r.status) + "\">" + esc(r.status) + "</span>" + (r.rc != null ? " (rc " + r.rc + ")" : "") + (r.detail ? "<br><span class=\"muted\">" + esc(r.detail) + "</span>" : "") + "</td></tr>";
+                    });
+                    runsList.innerHTML = html + "</table>";
+                    runsList.querySelectorAll("tr.scripts-clickable").forEach(tr => tr.addEventListener("click", () => {
+                        watch(tr.dataset.pack, tr.dataset.run);
+                        outputCard.scrollIntoView({ behavior: "smooth", block: "start" });
+                    }));
+                }).catch(err => { runsList.innerHTML = "<p class=\"error\">Could not list the runs: " + esc(err) + "</p>"; });
+            }
+            document.getElementById("scripts-runs-refresh").addEventListener("click", loadRuns);
+
+            loadForm.addEventListener("submit", e => {
+                e.preventDefault();
+                const f = uploadFile.files[0];
+                if (!f) { window.alert("Choose a package .zip first."); return; }
+                const fd = new FormData();
+                fd.set("csrf_token", CSRF_TOKEN); fd.set("pack", f);
+                uploadBtn.disabled = true; uploadStatus.textContent = "Sending " + f.name + " (" + fmtBytes(f.size) + ") to the EM and verifying its signature…";
+                post("/scripts/upload", fd).then(d => {
+                    uploadBtn.disabled = false;
+                    if (d.error) { uploadStatus.innerHTML = "<span class=\"error\">" + esc(d.error) + "</span>"; return; }
+                    const p = d.pack;
+                    uploadStatus.textContent = "Loaded '" + p.name + "' (" + p.files.length + " file(s)), signed by " + p.signer + ".";
+                    uploadFile.value = "";
+                    loadPacks().then(() => selectPack(p.name));
+                }).catch(err => { uploadBtn.disabled = false; uploadStatus.innerHTML = "<span class=\"error\">Upload failed: " + esc(err) + "</span>"; });
+            });
+
+            // first visit to the tab loads everything; later visits refresh the run list
+            let loaded = false;
+            const tabBtn = document.querySelector('.page-tab-btn[data-page-tab-target="scripts"]');
+            function firstLoad() {
+                if (loaded) { loadRuns(); return; }
+                loaded = true;
+                loadPacks(); loadAppliances(); loadRuns();
+            }
+            if (tabBtn) tabBtn.addEventListener("click", firstLoad);
+            if (tabBtn && tabBtn.classList.contains("active")) firstLoad();
         })();
     </script>
 </body>

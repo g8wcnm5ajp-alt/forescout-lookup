@@ -68,8 +68,11 @@ rm -rf "$PKG_DIR"
 mkdir -p "$PKG_DIR"
 cp "${DIR}/Deploy.sh" "${DIR}/Remove.sh" "${DIR}/Reset.sh" "$PKG_DIR/"
 cp "${DIR}/README-Deploy.md" "${PKG_DIR}/README.md"
-cp "${DIR}/webapp-query.py" "${DIR}/high-admission-trace.sh" "${DIR}/bundle-correlate.py" "${DIR}/radius-analyze.py" "$PKG_DIR/"
-echo "Staged Deploy.sh, Remove.sh, Reset.sh, README.md, webapp-query.py, high-admission-trace.sh, bundle-correlate.py, radius-analyze.py"
+cp "${DIR}/webapp-query.py" "${DIR}/high-admission-trace.sh" "${DIR}/bundle-correlate.py" "${DIR}/radius-analyze.py" "${DIR}/pack-sign.py" "$PKG_DIR/"
+# Scripts tab (v1.21.0): the trusted signer public keys Deploy.sh installs on the EM
+mkdir -p "${PKG_DIR}/pack-signers"
+cp "${DIR}"/pack-signers/*.pem "${DIR}/pack-signers/README.md" "${PKG_DIR}/pack-signers/"
+echo "Staged Deploy.sh, Remove.sh, Reset.sh, README.md, webapp-query.py, high-admission-trace.sh, bundle-correlate.py, radius-analyze.py, pack-sign.py, pack-signers/ ($(ls "${PKG_DIR}/pack-signers"/*.pem | wc -l) key(s))"
 # the runtime, verified against its published checksum before it is staged
 ( cd "$(dirname "$VENDOR_PYTHON")" && sha256sum -c --quiet "$(basename "$VENDOR_PYTHON").sha256" ) \
     || { echo "Error: ${VENDOR_PYTHON} does not match its .sha256 -- refusing to ship it." >&2; exit 1; }
@@ -95,12 +98,18 @@ if os.path.exists(zip_path):
     os.remove(zip_path)
 
 # Scripts that need +x once unzipped on the EM (a real Linux box).
-EXECUTABLE_NAMES = {"Deploy.sh", "Remove.sh", "Reset.sh", "webapp-query.py", "high-admission-trace.sh", "bundle-correlate.py", "radius-analyze.py"}
+EXECUTABLE_NAMES = {"Deploy.sh", "Remove.sh", "Reset.sh", "webapp-query.py", "high-admission-trace.sh", "bundle-correlate.py", "radius-analyze.py", "pack-sign.py"}
 
 with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
-    for name in sorted(os.listdir(src)):
-        full = os.path.join(src, name)
-        arcname = "ForeScoutTechSupport/" + name
+    entries = []
+    for root, dirs, files in os.walk(src):  # pack-signers/ is a subfolder (v1.21.0), so walk, not listdir
+        dirs.sort()
+        for f in sorted(files):
+            full = os.path.join(root, f)
+            entries.append((os.path.relpath(full, src).replace(os.sep, "/"), full))
+    for rel, full in entries:
+        name = os.path.basename(rel)
+        arcname = "ForeScoutTechSupport/" + rel
         info = zipfile.ZipInfo.from_file(full, arcname)
         info.create_system = 3  # Unix -- see the header comment for why this matters
         # Set the Unix permission bits explicitly rather than trust what

@@ -77,6 +77,9 @@ BUNDLED_CORRELATE_SCRIPT="${DIR}/bundle-correlate.py"
 # radius-analyze.py (RADIUS Log Analysis on the Live Analyze and Upload & Review tabs)
 RADIUS_SCRIPT="/root/scripts/webapp-query/radius-analyze.py"
 BUNDLED_RADIUS_SCRIPT="${DIR}/radius-analyze.py"
+# pack-signers/ (Scripts tab, v1.21.0): the public keys whose signed script packages the tab may run
+PACK_SIGNERS_DIR="/root/scripts/webapp-query/pack-signers"
+BUNDLED_PACK_SIGNERS_DIR="${DIR}/pack-signers"
 # Portable Python runtime -- see the header. Unpacked next to the wrapper
 # only when this EM has no python3 of its own.
 BUNDLED_PYTHON_TARBALL="${DIR}/python-runtime.tar.gz"
@@ -186,6 +189,25 @@ echo "Installed webapp-query.py at $WEBAPP_QUERY_WRAPPER"
 echo "Installed high-admission-trace.sh at $HAT_SCRIPT"
 echo "Installed bundle-correlate.py at $CORRELATE_SCRIPT"
 echo "Installed radius-analyze.py at $RADIUS_SCRIPT"
+# Scripts tab (v1.21.0): the trusted signer public keys. Only a package signed by one of these
+# can be loaded or run. Copied in (never deleting a .pem root placed there by hand); the directory
+# is root-only. The app has no verb that writes here.
+mkdir -p "$PACK_SIGNERS_DIR"
+chmod 700 "$PACK_SIGNERS_DIR"
+PEM_COUNT=0
+for pem in "${BUNDLED_PACK_SIGNERS_DIR}"/*.pem; do
+    [ -f "$pem" ] || continue
+    cp "$pem" "${PACK_SIGNERS_DIR}/$(basename "$pem")"
+    chmod 644 "${PACK_SIGNERS_DIR}/$(basename "$pem")"
+    PEM_COUNT=$((PEM_COUNT + 1))
+done
+if [ "$PEM_COUNT" -eq 0 ]; then
+    echo "WARNING: no signer keys in ${BUNDLED_PACK_SIGNERS_DIR} -- the Scripts tab will refuse every package until a public key .pem is placed in $PACK_SIGNERS_DIR" >&2
+else
+    echo "Installed $PEM_COUNT package signer key(s) in $PACK_SIGNERS_DIR: $(ls "$PACK_SIGNERS_DIR" | tr '\n' ' ')"
+fi
+mkdir -p "$(dirname "$WEBAPP_QUERY_WRAPPER")/packs"
+chmod 700 "$(dirname "$WEBAPP_QUERY_WRAPPER")/packs"
 
 mkdir -p "$KEY_DIR"
 if [ ! -f "$KEY_FILE" ]; then

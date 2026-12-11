@@ -301,20 +301,27 @@ appliance that owns the record. Same three-way assigned-to branch
 client-activity-log.sh and documented in Host Connection Detail
 Analysis.
 """
+import base64
 import concurrent.futures
+import glob
 import hashlib
 import html
+import io
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import socket
+import stat
 import subprocess
 import sys
+import tarfile
 import time
 import traceback
 import xml.etree.ElementTree as ET
+import zipfile
 
 IP_OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
 IP_RE = rf"{IP_OCTET}(?:\.{IP_OCTET}){{3}}"
@@ -5490,8 +5497,955 @@ def do_admtap_restart(target, digest):
                       "incomplete": None if "running" in status.lower() else "the service did not report running within 15 minutes"}))
 
 
+# ---------------------------------------------------------------------------
+# Scripts tab (David, 2026-12-11): signed script packages, loaded through the
+# app and run on the EM or an appliance. "Make sure only signed zips are run."
+#
+# A package is a plain .zip (see pack-sign.py for the format and the signing
+# tool): the script files, an optional manifest.json, MANIFEST.sha256 (one
+# sha256 per file) and MANIFEST.sha256.sig (RSA-SHA256 over that list). It is
+# accepted only when the signature verifies against one of the public keys in
+# PACK_SIGNERS_DIR, every listed file matches its hash, and no unlisted file
+# exists. The same check runs at upload AND again before every run, on the
+# unpacked tree, so nothing changed on disk can run either. The trust list is
+# a root-only directory on this EM, installed by Deploy.sh; the app has no
+# verb that can add to it.
+#
+# Layout under packs/ (next to this script):
+#   <name>/                the signed files, exactly as in the zip
+#   .zips/<name>.zip       the uploaded zip, kept for reference
+#   .meta/<name>.json      the pack record (manifest + who/when/signer)
+#   .runs/<name>/<id>/     one run: runner.sh, pid, rc, output.log, status.json
+# An appliance run copies the pack to PACK_APPLIANCE_DIR/<name> on that box
+# over the EM's own root trust and keeps the run files there; this EM keeps
+# the status record and reads output/rc/pid back over SSH.
+#
+#   packupload <zip> <user>            zip bytes on stdin -> verify, unpack, record
+#   packlist | packinfo <name> | packdelete <name>
+#   packpreview <name> <target>        {"values":{},"extra":""} on stdin -> command + digest
+#   packrun <name> <target> <digest> <user>   same stdin; refused unless the digest matches
+#   packstatus <name> <run> | packkill <name> <run> | packruns
+#   packoutput <name> <run>            full output text (JSON)
+#   packcollect <name> <run>           zip of the manifest's outputs (BEGIN-BINARY)
+# ---------------------------------------------------------------------------
+PACKS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "packs")
+PACK_SIGNERS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pack-signers")
+PACK_AUDIT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts-audit.log")
+PACK_APPLIANCE_DIR = "/root/scripts/webapp-packs"
+PACK_SUMS, PACK_SIG, PACK_MANIFEST = "MANIFEST.sha256", "MANIFEST.sha256.sig", "manifest.json"
+PACK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+PACK_ZIP_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,120}\.zip$")
+PACK_RUN_ID_RE = re.compile(r"^\d{13}-[0-9a-f]{6}$")
+PACK_USER_RE = re.compile(r"^[A-Za-z0-9_.@\-]{1,64}$")
+PACK_ARG_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+PACK_FLAG_RE = re.compile(r"^-{1,2}[A-Za-z0-9][A-Za-z0-9_-]{0,40}$")
+PACK_OUTPUT_GLOB_RE = re.compile(r"^[A-Za-z0-9_./*?@+-]{1,300}$")
+PACK_INTERPRETERS = ("bash", "sh", "python3")
+PACK_RUNS_ON = ("em", "appliance", "any")
+PACK_MAX_ZIP_BYTES = 50 * 1024 * 1024
+PACK_MAX_FILES = 500
+PACK_MAX_UNPACKED_BYTES = 200 * 1024 * 1024
+PACK_MAX_FILE_BYTES = 100 * 1024 * 1024
+PACK_MAX_ARGS = 32
+PACK_ARG_MAX_LEN = 300
+PACK_OUTPUT_TAIL_BYTES = 400_000
+PACK_OUTPUT_FULL_BYTES = 5_000_000
+PACK_ENTRY_TEXT_BYTES = 200_000
+PACK_RUNS_LISTED = 40
+
+
+def _pack_audit(line):
+    try:
+        with open(PACK_AUDIT_PATH, "a") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()) + " " + line + "\n")
+    except OSError:
+        pass
+
+
+def _pack_validate_manifest(raw, files):
+    """Same rules as pack-sign.py's validate_manifest -- keep the two in step. Raises ValueError."""
+    if raw is None:
+        scripts = [f for f in files if "/" not in f and f.lower().endswith((".sh", ".py"))]
+        if len(scripts) != 1:
+            raise ValueError("no manifest.json and the zip root does not hold exactly one .sh/.py entry script "
+                             f"(found {len(scripts)}) -- add a manifest.json naming the entry")
+        raw = {"entry": scripts[0]}
+    if not isinstance(raw, dict):
+        raise ValueError("manifest.json must hold a JSON object")
+    m = {}
+    name = raw.get("name")
+    if name is not None and not (isinstance(name, str) and PACK_NAME_RE.match(name)):
+        raise ValueError("manifest name must be 1-40 chars: lower-case letters, digits, '_' or '-'")
+    m["name"] = name
+    for key in ("version", "description"):
+        v = raw.get(key, "")
+        if not isinstance(v, str) or len(v) > 400:
+            raise ValueError(f"manifest {key} must be a string of at most 400 characters")
+        m[key] = v
+    entry = raw.get("entry")
+    if not isinstance(entry, str) or not entry or entry.startswith("/") or ".." in entry.split("/") or "\\" in entry:
+        raise ValueError("manifest entry must be a relative path inside the package")
+    if entry not in files:
+        raise ValueError(f"manifest entry '{entry}' is not in the package")
+    m["entry"] = entry
+    interp = raw.get("interpreter")
+    if interp is None:
+        interp = "python3" if entry.lower().endswith(".py") else "bash"
+    if interp not in PACK_INTERPRETERS:
+        raise ValueError(f"manifest interpreter must be one of {', '.join(PACK_INTERPRETERS)}")
+    m["interpreter"] = interp
+    runs_on = raw.get("runs_on", "em")
+    if runs_on not in PACK_RUNS_ON:
+        raise ValueError(f"manifest runs_on must be one of {', '.join(PACK_RUNS_ON)}")
+    m["runs_on"] = runs_on
+    args = raw.get("args", [])
+    if not isinstance(args, list) or len(args) > 20:
+        raise ValueError("manifest args must be a list of at most 20 entries")
+    norm_args, seen = [], set()
+    for a in args:
+        if not isinstance(a, dict) or not isinstance(a.get("name"), str) or not PACK_ARG_NAME_RE.match(a["name"]):
+            raise ValueError("every manifest arg needs a name of 1-40 letters/digits/'_'/'-'")
+        if a["name"] in seen:
+            raise ValueError(f"manifest arg '{a['name']}' is listed twice")
+        seen.add(a["name"])
+        flag = a.get("flag")
+        if flag is not None and not (isinstance(flag, str) and PACK_FLAG_RE.match(flag)):
+            raise ValueError(f"manifest arg '{a['name']}': flag must look like -x or --long-name")
+        for key in ("label", "default", "help"):
+            v = a.get(key, "")
+            if not isinstance(v, str) or len(v) > 300 or "\n" in v:
+                raise ValueError(f"manifest arg '{a['name']}': {key} must be a single-line string of at most 300 characters")
+        norm_args.append({"name": a["name"], "label": a.get("label") or a["name"], "default": a.get("default", ""),
+                          "required": bool(a.get("required", False)), "flag": flag, "help": a.get("help", "")})
+    m["args"] = norm_args
+    m["allow_extra_args"] = bool(raw.get("allow_extra_args", True))
+    t = raw.get("timeout_seconds", 1800)
+    if not isinstance(t, int) or isinstance(t, bool) or not 60 <= t <= 14400:
+        raise ValueError("manifest timeout_seconds must be a whole number from 60 to 14400")
+    m["timeout_seconds"] = t
+    outputs = raw.get("outputs", [])
+    if not isinstance(outputs, list) or len(outputs) > 20 or not all(
+            isinstance(o, str) and PACK_OUTPUT_GLOB_RE.match(o) and ".." not in o.split("/") for o in outputs):
+        raise ValueError("manifest outputs must be a list of at most 20 path/glob strings "
+                         "(letters, digits, _ . / * ? @ + -, no '..')")
+    m["outputs"] = outputs
+    extra = set(raw) - {"name", "version", "description", "entry", "interpreter", "runs_on", "args",
+                        "allow_extra_args", "timeout_seconds", "outputs"}
+    if extra:
+        raise ValueError(f"manifest.json has unknown keys: {', '.join(sorted(extra))}")
+    return m
+
+
+def _pack_walk(folder):
+    out = []
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted(dirs)
+        for f in sorted(files):
+            full = os.path.join(root, f)
+            if os.path.islink(full):
+                raise ValueError(f"{os.path.relpath(full, folder)} is a symbolic link -- packages hold plain files only")
+            out.append(os.path.relpath(full, folder).replace(os.sep, "/"))
+    return sorted(out)
+
+
+def _pack_sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _pack_parse_sums(text):
+    entries = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        m = re.fullmatch(r"([0-9a-f]{64})  (\S.*)", line)
+        if not m or m.group(2) in entries:
+            raise ValueError(f"{PACK_SUMS} line {n} is malformed or repeats a path")
+        entries[m.group(2)] = m.group(1)
+    return entries
+
+
+def _pack_signers():
+    """The trusted public keys: every *.pem in PACK_SIGNERS_DIR (root-only; Deploy.sh installs the package's
+    pack-signers/, more can be dropped in by hand). [] when the directory is missing or empty."""
+    if not os.path.isdir(PACK_SIGNERS_DIR):
+        return []
+    return sorted(os.path.join(PACK_SIGNERS_DIR, f) for f in os.listdir(PACK_SIGNERS_DIR) if f.endswith(".pem"))
+
+
+_pack_fp_cache = {}
+
+
+def _pack_fingerprint(pem):
+    if pem not in _pack_fp_cache:
+        # not run(): that helper decodes as text and the DER bytes are needed raw
+        try:
+            p = subprocess.run(["openssl", "pkey", "-pubin", "-in", pem, "-outform", "DER"], capture_output=True, timeout=20)
+            _pack_fp_cache[pem] = hashlib.sha256(p.stdout).hexdigest() if p.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired):
+            _pack_fp_cache[pem] = None
+    return _pack_fp_cache[pem]
+
+
+def _pack_verify_dir(folder):
+    """
+    The gate. Returns (manifest, signer_pem, files, sums_sha256) or raises ValueError with the reason:
+    signature missing / not from a trusted signer / a file changed, added or missing since signing /
+    manifest invalid. Called at upload and again before every preview and run.
+    """
+    sums_path, sig_path = os.path.join(folder, PACK_SUMS), os.path.join(folder, PACK_SIG)
+    if not os.path.isfile(sums_path) or not os.path.isfile(sig_path):
+        raise ValueError(f"the package is not signed ({PACK_SUMS} / {PACK_SIG} missing). Sign it with pack-sign.py.")
+    signers = _pack_signers()
+    if not signers:
+        raise ValueError(f"no trusted signer keys are installed on the EM ({PACK_SIGNERS_DIR} is empty) -- "
+                         "re-run Deploy.sh, or place the signer's public key .pem there as root")
+    signer = None
+    for pem in signers:
+        out, err, rc = run(["openssl", "dgst", "-sha256", "-verify", pem, "-signature", sig_path, sums_path], timeout=30)
+        if rc == 0 and "Verified OK" in out:
+            signer = pem
+            break
+    if signer is None:
+        names = ", ".join(os.path.basename(p) for p in signers)
+        raise ValueError(f"the signature does not verify against any trusted signer (trusted: {names})")
+    with open(sums_path, encoding="utf-8") as f:
+        sums_text = f.read()
+    listed = _pack_parse_sums(sums_text)
+    present = [f for f in _pack_walk(folder) if f not in (PACK_SUMS, PACK_SIG)]
+    unlisted = sorted(set(present) - set(listed))
+    missing = sorted(set(listed) - set(present))
+    if unlisted:
+        raise ValueError(f"file(s) not covered by the signature: {', '.join(unlisted[:10])}")
+    if missing:
+        raise ValueError(f"signed file(s) missing from the package: {', '.join(missing[:10])}")
+    for rel, digest in listed.items():
+        if _pack_sha256_file(os.path.join(folder, rel)) != digest:
+            raise ValueError(f"'{rel}' does not match its signed hash -- the package was changed after signing")
+    raw = None
+    if PACK_MANIFEST in listed:
+        with open(os.path.join(folder, PACK_MANIFEST), encoding="utf-8") as f:
+            try:
+                raw = json.load(f)
+            except ValueError as e:
+                raise ValueError(f"{PACK_MANIFEST} is not valid JSON: {e}")
+    manifest = _pack_validate_manifest(raw, present)
+    return manifest, signer, present, hashlib.sha256(sums_text.encode()).hexdigest()
+
+
+def _pack_safe_extract(zip_path, dest):
+    """Unpacks a zip, refusing absolute paths, '..', symlinks, oversize or too many files; a single
+    top-level folder wrapping everything is stripped."""
+    with zipfile.ZipFile(zip_path) as zf:
+        infos = [i for i in zf.infolist() if not i.filename.endswith("/")]
+        if not infos:
+            raise ValueError("the zip is empty")
+        if len(infos) > PACK_MAX_FILES:
+            raise ValueError(f"the zip holds more than {PACK_MAX_FILES} files")
+        total = 0
+        for i in infos:
+            name = i.filename.replace("\\", "/")
+            parts = name.split("/")
+            if name.startswith("/") or ".." in parts or "" in parts[:-1] or ":" in parts[0]:
+                raise ValueError(f"unsafe path in the zip: {i.filename}")
+            if (i.external_attr >> 16) & 0o170000 == stat.S_IFLNK:
+                raise ValueError(f"symbolic link in the zip: {i.filename}")
+            if i.file_size > PACK_MAX_FILE_BYTES:
+                raise ValueError(f"{i.filename} is over {PACK_MAX_FILE_BYTES // (1024 * 1024)} MB")
+            total += i.file_size
+            if total > PACK_MAX_UNPACKED_BYTES:
+                raise ValueError(f"the zip unpacks to more than {PACK_MAX_UNPACKED_BYTES // (1024 * 1024)} MB")
+        tops = {i.filename.replace("\\", "/").split("/")[0] for i in infos}
+        strip = None
+        if len(tops) == 1 and all("/" in i.filename.replace("\\", "/") for i in infos):
+            strip = tops.pop() + "/"
+        for i in infos:
+            name = i.filename.replace("\\", "/")
+            rel = name[len(strip):] if strip else name
+            target = os.path.join(dest, *rel.split("/"))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(i) as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            if (i.external_attr >> 16) & 0o111 or rel.lower().endswith((".sh", ".py")):
+                os.chmod(target, 0o755)
+
+
+def _pack_dir(name):
+    return os.path.join(PACKS_DIR, name)
+
+
+def _pack_meta_path(name):
+    return os.path.join(PACKS_DIR, ".meta", name + ".json")
+
+
+def _pack_runs_dir(name):
+    return os.path.join(PACKS_DIR, ".runs", name)
+
+
+def _pack_load(name):
+    if not PACK_NAME_RE.match(name or ""):
+        fail(f"'{name}' is not a valid package name")
+    try:
+        with open(_pack_meta_path(name)) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        fail(f"no loaded package called '{name}'")
+    if not os.path.isdir(_pack_dir(name)):
+        fail(f"package '{name}' has no files on disk -- upload it again")
+    return rec
+
+
+def _pack_save(rec):
+    os.makedirs(os.path.dirname(_pack_meta_path(rec["name"])), exist_ok=True)
+    tmp = _pack_meta_path(rec["name"]) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(rec, f)
+    os.replace(tmp, _pack_meta_path(rec["name"]))
+
+
+def _pack_user(user):
+    return user if user and user != "-" and PACK_USER_RE.match(user) else "unknown"
+
+
+def do_pack_upload(filename, user):
+    """Zip bytes on stdin. Verified before anything is kept: an unsigned, unknown-signer or altered
+    package never lands under packs/<name>/ -- it is deleted with the reason returned."""
+    if not PACK_ZIP_NAME_RE.match(filename or ""):
+        fail(f"'{filename}' is not a valid package filename (letters/digits/./-/_ and .zip)")
+    user = _pack_user(user)
+    incoming = os.path.join(PACKS_DIR, ".incoming")
+    os.makedirs(incoming, exist_ok=True)
+    token = f"{int(time.time())}-{os.urandom(3).hex()}"
+    zip_tmp = os.path.join(incoming, token + ".zip")
+    dir_tmp = os.path.join(incoming, token)
+    size = 0
+    h = hashlib.sha256()
+    try:
+        with open(zip_tmp, "wb") as f:
+            while True:
+                block = sys.stdin.buffer.read(1024 * 1024)
+                if not block:
+                    break
+                size += len(block)
+                if size > PACK_MAX_ZIP_BYTES:
+                    raise ValueError(f"the zip is over the {PACK_MAX_ZIP_BYTES // (1024 * 1024)} MB limit")
+                h.update(block)
+                f.write(block)
+        if size == 0:
+            raise ValueError("no data received for the upload")
+        os.makedirs(dir_tmp)
+        try:
+            _pack_safe_extract(zip_tmp, dir_tmp)
+        except zipfile.BadZipFile:
+            raise ValueError("the file is not a zip archive")
+        manifest, signer, files, sums_sha = _pack_verify_dir(dir_tmp)
+        name = manifest["name"] or re.sub(r"[^a-z0-9_-]", "-", filename[:-4].lower())[:40].strip("-")
+        if not PACK_NAME_RE.match(name):
+            raise ValueError(f"'{name}' is not a usable package name -- set \"name\" in {PACK_MANIFEST}")
+        runs_dir = _pack_runs_dir(name)
+        if os.path.isdir(runs_dir) and _pack_running_ids(name):
+            raise ValueError(f"package '{name}' has a run in progress -- wait for it or kill it, then load again")
+    except ValueError as e:
+        shutil.rmtree(dir_tmp, ignore_errors=True)
+        try:
+            os.remove(zip_tmp)
+        except OSError:
+            pass
+        _pack_audit(f"upload REFUSED '{filename}' by {user}: {e}")
+        fail(f"Package refused: {e}")
+    # replace an earlier copy of the same package; its run history is kept (lives outside the pack dir)
+    final = _pack_dir(name)
+    if os.path.isdir(final):
+        shutil.rmtree(final)
+    os.replace(dir_tmp, final)
+    os.makedirs(os.path.join(PACKS_DIR, ".zips"), exist_ok=True)
+    os.replace(zip_tmp, os.path.join(PACKS_DIR, ".zips", name + ".zip"))
+    rec = dict(manifest)
+    rec.update({
+        "name": name, "files": [{"path": p, "size": os.path.getsize(os.path.join(final, p))} for p in files],
+        "uploaded_at": int(time.time()), "uploaded_by": user, "zip_name": filename, "zip_size": size,
+        "zip_sha256": h.hexdigest(), "sums_sha256": sums_sha,
+        "signer": os.path.basename(signer), "signer_fingerprint": _pack_fingerprint(signer),
+    })
+    _pack_save(rec)
+    _pack_audit(f"upload '{filename}' by {user}: package '{name}' ({len(files)} files, {size} B, zip sha256 {h.hexdigest()[:12]}) "
+                f"signed by {rec['signer']} fp {str(rec['signer_fingerprint'])[:16]}")
+    print(json.dumps({"pack": rec}))
+
+
+def _pack_records():
+    meta = os.path.join(PACKS_DIR, ".meta")
+    recs = []
+    if os.path.isdir(meta):
+        for f in sorted(os.listdir(meta)):
+            if f.endswith(".json"):
+                try:
+                    with open(os.path.join(meta, f)) as fh:
+                        rec = json.load(fh)
+                    if os.path.isdir(_pack_dir(rec["name"])):
+                        recs.append(rec)
+                except (OSError, ValueError, KeyError):
+                    continue
+    return recs
+
+
+def do_pack_list():
+    signers = [{"file": os.path.basename(p), "fingerprint": _pack_fingerprint(p)} for p in _pack_signers()]
+    print(json.dumps({"packs": _pack_records(), "signers": signers, "signers_dir": PACK_SIGNERS_DIR,
+                      "em": EM_IP, "appliance_dir": PACK_APPLIANCE_DIR}))
+
+
+def do_pack_info(name):
+    rec = _pack_load(name)
+    folder = _pack_dir(name)
+    try:
+        _pack_verify_dir(folder)
+        rec["verified"], rec["verify_error"] = True, None
+    except ValueError as e:
+        rec["verified"], rec["verify_error"] = False, str(e)
+    entry_path = os.path.join(folder, rec["entry"])
+    try:
+        with open(entry_path, "rb") as f:
+            data = f.read(PACK_ENTRY_TEXT_BYTES + 1)
+        rec["entry_text"] = data[:PACK_ENTRY_TEXT_BYTES].decode("utf-8", errors="replace")
+        rec["entry_truncated"] = len(data) > PACK_ENTRY_TEXT_BYTES
+    except OSError as e:
+        rec["entry_text"], rec["entry_truncated"] = f"(cannot read {rec['entry']}: {e})", False
+    rec["pack_dir"] = folder
+    print(json.dumps({"pack": rec}))
+
+
+def do_pack_delete(name):
+    rec = _pack_load(name)
+    if _pack_running_ids(name):
+        fail(f"package '{name}' has a run in progress -- wait for it or kill it first")
+    shutil.rmtree(_pack_dir(name), ignore_errors=True)
+    for p in (_pack_meta_path(name), os.path.join(PACKS_DIR, ".zips", name + ".zip")):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    _pack_audit(f"delete package '{name}' (uploaded by {rec.get('uploaded_by')} at {rec.get('uploaded_at')})")
+    print(json.dumps({"ok": True, "name": name}))
+
+
+def _pack_read_stdin_json():
+    try:
+        raw = sys.stdin.read(200_000)
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        fail("the argument values are not valid JSON")
+    if not isinstance(data, dict):
+        fail("the argument values must be a JSON object")
+    return data
+
+
+def _pack_check_arg(value, what):
+    if not isinstance(value, str):
+        fail(f"{what} must be a string")
+    if len(value) > PACK_ARG_MAX_LEN:
+        fail(f"{what} is longer than {PACK_ARG_MAX_LEN} characters")
+    if "\n" in value or "\r" in value or "\x00" in value:
+        fail(f"{what} may not contain line breaks")
+    return value
+
+
+def _pack_argv(rec, values, extra, mode):
+    """The exact argument vector a run would get: the interpreter, the entry file, then the manifest's
+    arguments in order (flagged or positional), then the free-text extra arguments shell-split."""
+    if rec["interpreter"] == "python3":
+        interp = sys.executable if mode == "em" else "python3"
+    else:
+        interp = "/bin/" + rec["interpreter"]
+    argv = [interp, rec["entry"]]
+    if not isinstance(values, dict):
+        fail("values must be a JSON object")
+    for a in rec["args"]:
+        v = _pack_check_arg(values.get(a["name"], a["default"]), f"argument '{a['label']}'")
+        if not v.strip():
+            if a["required"]:
+                fail(f"argument '{a['label']}' is required")
+            continue
+        if a.get("flag"):
+            argv += [a["flag"], v]
+        else:
+            argv.append(v)
+    extra = _pack_check_arg(extra or "", "extra arguments")
+    if extra.strip():
+        if not rec.get("allow_extra_args", True):
+            fail("this package does not take extra arguments")
+        try:
+            tokens = shlex.split(extra)
+        except ValueError as e:
+            fail(f"extra arguments: {e}")
+        for t in tokens:
+            _pack_check_arg(t, "an extra argument")
+        argv += tokens
+    if len(argv) - 2 > PACK_MAX_ARGS:
+        fail(f"more than {PACK_MAX_ARGS} arguments")
+    return argv
+
+
+def _pack_digest(target, name, sums_sha, command):
+    return hashlib.sha256("\n".join([target, name, sums_sha, command]).encode()).hexdigest()
+
+
+def _pack_prepare(name, target):
+    """Shared by preview and run: the record, a fresh verification of the files on disk, the target's
+    mode, and the manifest's runs_on check."""
+    rec = _pack_load(name)
+    mode, appliance = resolve_target(target)
+    if mode is None:
+        fail(f"'{target}' is not a known EM or managed appliance")
+    if rec["runs_on"] == "em" and mode != "em":
+        fail(f"package '{name}' runs on the EM only (manifest runs_on = em)")
+    if rec["runs_on"] == "appliance" and mode != "appliance":
+        fail(f"package '{name}' runs on an appliance only (manifest runs_on = appliance)")
+    try:
+        manifest, signer, files, sums_sha = _pack_verify_dir(_pack_dir(name))
+    except ValueError as e:
+        _pack_audit(f"verify FAILED for package '{name}' before a run on {target}: {e}")
+        fail(f"Refused: package '{name}' no longer verifies ({e}). Load it again.")
+    if sums_sha != rec.get("sums_sha256"):
+        fail(f"Refused: package '{name}' on disk is not the one that was loaded. Load it again.")
+    return rec, mode, appliance, signer, sums_sha
+
+
+def do_pack_preview(name, target):
+    data = _pack_read_stdin_json()
+    rec, mode, appliance, signer, sums_sha = _pack_prepare(name, target)
+    argv = _pack_argv(rec, data.get("values") or {}, data.get("extra") or "", mode)
+    command = " ".join(shlex.quote(x) for x in argv)
+    print(json.dumps({
+        "name": name, "target": target, "is_em": mode == "em", "argv": argv, "command": command,
+        "digest": _pack_digest(target, name, sums_sha, command),
+        "signer": os.path.basename(signer), "signer_fingerprint": _pack_fingerprint(signer),
+        "timeout_seconds": rec["timeout_seconds"], "outputs": rec["outputs"],
+        "runs_in": (f"{_pack_runs_dir(name)}/<run id>/work" if mode == "em"
+                    else f"{PACK_APPLIANCE_DIR}/.runs/{name}/<run id>/work"),
+        "entry": rec["entry"], "version": rec.get("version", ""),
+    }))
+
+
+def _pack_run_dir(name, run_id):
+    return os.path.join(_pack_runs_dir(name), run_id)
+
+
+def _pack_status_path(name, run_id):
+    return os.path.join(_pack_run_dir(name, run_id), "status.json")
+
+
+def _pack_load_status(name, run_id):
+    if not PACK_NAME_RE.match(name or "") or not PACK_RUN_ID_RE.match(run_id or ""):
+        fail("invalid package name or run id")
+    try:
+        with open(_pack_status_path(name, run_id)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        fail(f"no run {run_id} for package '{name}'")
+
+
+def _pack_save_status(st):
+    path = _pack_status_path(st["pack"], st["id"])
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, path)
+
+
+def _pack_running_ids(name):
+    runs_dir = _pack_runs_dir(name)
+    if not os.path.isdir(runs_dir):
+        return []
+    ids = []
+    for rid in os.listdir(runs_dir):
+        try:
+            with open(os.path.join(runs_dir, rid, "status.json")) as f:
+                if json.load(f).get("status") == "running":
+                    ids.append(rid)
+        except (OSError, ValueError):
+            continue
+    return ids
+
+
+def _pack_runner_text(st, work_dir, run_dir):
+    """runner.sh: records its own pid (it is the process-group leader -- started with setsid /
+    start_new_session), runs the command under `timeout` from the pack directory, then writes the
+    exit code. 124 = timed out, 137/143 = killed."""
+    cmd = " ".join(shlex.quote(x) for x in st["argv"])
+    return (
+        "#!/bin/bash\n"
+        f"echo $$ > {shlex.quote(run_dir)}/pid\n"
+        f"cd {shlex.quote(work_dir)} || {{ echo \"cannot cd to {work_dir}\"; echo 1 > {shlex.quote(run_dir)}/rc; exit 1; }}\n"
+        f"echo \"[scripts] {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())} start on {st['target']}: {cmd}\"\n"
+        f"timeout -k 30 {int(st['timeout_seconds'])} {cmd}\n"
+        "rc=$?\n"
+        f"echo \"[scripts] $(date -u '+%Y-%m-%d %H:%M:%S UTC') end, exit code $rc\"\n"
+        f"echo $rc > {shlex.quote(run_dir)}/rc\n"
+    )
+
+
+def _pack_remote_run_dir(name, run_id):
+    return f"{PACK_APPLIANCE_DIR}/.runs/{name}/{run_id}"
+
+
+def _pack_push_to_appliance(name, appliance, work_dir):
+    """Copies the verified packs/<name>/ tree into the run's own work directory on the appliance (tar.gz,
+    base64 over the EM's own root SSH trust). Not re-verified on the appliance: it is a byte copy of a
+    tree verified a moment ago by _pack_prepare, and the appliance holds no signer keys -- this EM is
+    the gate."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        tar.add(_pack_dir(name), arcname="work")
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    parent = os.path.dirname(work_dir)
+    cmd = (f"rm -rf {shlex.quote(work_dir)} && mkdir -p {shlex.quote(parent)} && "
+           f"base64 -d | tar -xzf - -C {shlex.quote(parent)} && echo PUSHED-OK")
+    out, err, rc = ssh_appliance(appliance, cmd, timeout=300, input=b64)
+    if "PUSHED-OK" not in out:
+        fail(f"could not copy the package to {appliance}: {(err or out).strip()[:400] or f'exit code {rc}'}")
+
+
+PACK_RUNS_KEPT = 30
+
+
+def _pack_prune_runs(name):
+    """Keeps the newest PACK_RUNS_KEPT finished runs of a package (each holds a copy of the tree plus its
+    output); older ones go, on this EM and, best effort, on the appliance they ran on."""
+    runs_dir = _pack_runs_dir(name)
+    if not os.path.isdir(runs_dir):
+        return
+    finished = []
+    for rid in os.listdir(runs_dir):
+        try:
+            with open(os.path.join(runs_dir, rid, "status.json")) as f:
+                st = json.load(f)
+            if st.get("status") != "running":
+                finished.append((st.get("started_at", 0), rid, st))
+        except (OSError, ValueError):
+            continue
+    finished.sort(reverse=True)
+    for _, rid, st in finished[PACK_RUNS_KEPT:]:
+        shutil.rmtree(os.path.join(runs_dir, rid), ignore_errors=True)
+        if st.get("remote_dir"):
+            ssh_appliance(st["target"], f"rm -rf {shlex.quote(st['remote_dir'])}", timeout=30)
+
+
+def do_pack_run(name, target, digest, user):
+    data = _pack_read_stdin_json()
+    user = _pack_user(user)
+    rec, mode, appliance, signer, sums_sha = _pack_prepare(name, target)
+    argv = _pack_argv(rec, data.get("values") or {}, data.get("extra") or "", mode)
+    command = " ".join(shlex.quote(x) for x in argv)
+    if _pack_digest(target, name, sums_sha, command) != digest:
+        fail("Refused: this is not the command that was previewed. Preview again, then run.")
+    for rid in _pack_running_ids(name):
+        try:
+            with open(_pack_status_path(name, rid)) as f:
+                if json.load(f).get("target") == target:
+                    fail(f"package '{name}' is already running on {target} (run {rid}) -- wait for it or kill it first")
+        except (OSError, ValueError):
+            continue
+    run_id = f"{int(time.time() * 1000)}-{os.urandom(3).hex()}"
+    run_dir = _pack_run_dir(name, run_id)
+    os.makedirs(run_dir)
+    _pack_prune_runs(name)
+    # Every run works in its own copy of the verified tree, never in packs/<name>/ itself: a script that
+    # writes beside itself (out/, logs, caches) would otherwise leave unsigned files there and the next
+    # verification would rightly refuse the package (found in the 2026-12-11 lab test).
+    remote_run_dir = None if mode == "em" else _pack_remote_run_dir(name, run_id)
+    work_dir = os.path.join(run_dir, "work") if mode == "em" else f"{remote_run_dir}/work"
+    st = {
+        "id": run_id, "pack": name, "version": rec.get("version", ""), "target": target, "is_em": mode == "em",
+        "argv": argv, "command": command, "timeout_seconds": rec["timeout_seconds"], "outputs": rec["outputs"],
+        "signer": os.path.basename(signer), "started_at": int(time.time()), "started_by": user,
+        "finished_at": None, "status": "running", "rc": None, "detail": None,
+        "remote_dir": remote_run_dir, "work_dir": work_dir,
+    }
+    _pack_save_status(st)
+    if mode == "em":
+        shutil.copytree(_pack_dir(name), work_dir, symlinks=False)
+        runner = os.path.join(run_dir, "runner.sh")
+        with open(runner, "w") as f:
+            f.write(_pack_runner_text(st, st["work_dir"], run_dir))
+        os.chmod(runner, 0o755)
+        log = open(os.path.join(run_dir, "output.log"), "ab")
+        try:
+            subprocess.Popen(["/bin/bash", runner], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                             cwd=st["work_dir"], start_new_session=True, close_fds=True)
+        finally:
+            log.close()
+    else:
+        _pack_push_to_appliance(name, appliance, work_dir)
+        rdir = st["remote_dir"]
+        runner_text = _pack_runner_text(st, st["work_dir"], rdir)
+        # Two SSH calls, deliberately: writing the runner (stdin) and starting it must not share one
+        # command line -- `a && cat > f && setsid ... &` backgrounds the WHOLE and-list, so cat ran in
+        # the background with no stdin and left a 0-byte runner.sh (2026-12-11 lab test).
+        q = shlex.quote(rdir)
+        out, err, rc = ssh_appliance(appliance, f"mkdir -p {q} && cat > {q}/runner.sh && chmod 755 {q}/runner.sh && "
+                                                f"test -s {q}/runner.sh && echo WRITTEN-OK", timeout=60, input=runner_text)
+        if "WRITTEN-OK" not in out:
+            st.update(status="failed", finished_at=int(time.time()), detail=f"could not write the runner on {appliance}: {(err or out).strip()[:400]}")
+            _pack_save_status(st)
+            _pack_audit(f"run {run_id} package '{name}' on {target} by {user}: START FAILED: {st['detail']}")
+            fail(st["detail"])
+        cmd = (f"( setsid nohup /bin/bash {q}/runner.sh > {q}/output.log 2>&1 < /dev/null & ) ; "
+               f"for i in 1 2 3 4 5 6 7 8 9 10; do test -s {q}/pid && break; sleep 0.5; done; "
+               f"test -s {q}/pid && echo STARTED-OK")
+        out, err, rc = ssh_appliance(appliance, cmd, timeout=60)
+        if "STARTED-OK" not in out:
+            st.update(status="failed", finished_at=int(time.time()), detail=f"could not start on {appliance}: {(err or out).strip()[:400]}")
+            _pack_save_status(st)
+            _pack_audit(f"run {run_id} package '{name}' on {target} by {user}: START FAILED: {st['detail']}")
+            fail(st["detail"])
+    _pack_audit(f"run {run_id} package '{name}' on {target} by {user}: {command} (timeout {rec['timeout_seconds']}s, signer {st['signer']})")
+    print(json.dumps({"run_id": run_id, "status": st}))
+
+
+def _pack_probe_local(st):
+    """(finished?, rc, pid_alive, output_tail) for a run on this EM."""
+    run_dir = _pack_run_dir(st["pack"], st["id"])
+    rc = None
+    try:
+        with open(os.path.join(run_dir, "rc")) as f:
+            rc = int(f.read().strip())
+    except (OSError, ValueError):
+        pass
+    alive = False
+    try:
+        with open(os.path.join(run_dir, "pid")) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        alive = True
+    except (OSError, ValueError):
+        alive = False
+    tail = _pack_tail_file(os.path.join(run_dir, "output.log"), PACK_OUTPUT_TAIL_BYTES)
+    return rc is not None, rc, alive, tail
+
+
+def _pack_tail_file(path, nbytes):
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size > nbytes:
+                f.seek(size - nbytes)
+            data = f.read()
+        text = data.decode("utf-8", errors="replace")
+        return ("[... earlier output cut, download the full output ...]\n" + text) if size > nbytes else text
+    except OSError:
+        return ""
+
+
+def _pack_probe_remote(st, nbytes=PACK_OUTPUT_TAIL_BYTES):
+    rdir = st["remote_dir"]
+    cmd = (f"cat {shlex.quote(rdir)}/rc 2>/dev/null; echo '##PACK##'; "
+           f"p=$(cat {shlex.quote(rdir)}/pid 2>/dev/null); [ -n \"$p\" ] && kill -0 $p 2>/dev/null && echo alive; echo '##PACK##'; "
+           f"s=$(stat -c %s {shlex.quote(rdir)}/output.log 2>/dev/null || echo 0); echo $s; echo '##PACK##'; "
+           f"tail -c {int(nbytes)} {shlex.quote(rdir)}/output.log 2>/dev/null")
+    out, err, rc = ssh_appliance(st["target"], cmd, timeout=60)
+    parts = out.split("##PACK##")
+    if len(parts) < 4:
+        return None, None, None, f"(could not read the run on {st['target']}: {(err or out).strip()[:300]})"
+    rc_text, alive_text, size_text, tail = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].lstrip("\n")
+    rcv = int(rc_text) if rc_text.lstrip("-").isdigit() else None
+    size = int(size_text) if size_text.isdigit() else 0
+    if size > nbytes:
+        tail = "[... earlier output cut, download the full output ...]\n" + tail
+    return rcv is not None, rcv, alive_text == "alive", tail
+
+
+def _pack_finish(st, rc, detail=None):
+    if rc == 0:
+        st["status"] = "complete"
+    elif rc == 124:
+        st["status"], detail = "failed", detail or f"timed out after {st['timeout_seconds']} s"
+    elif rc in (137, 143) or st.get("kill_requested"):
+        st["status"], detail = "killed", detail or "killed"
+    else:
+        st["status"] = "failed"
+    st["rc"], st["finished_at"], st["detail"] = rc, int(time.time()), detail
+    _pack_save_status(st)
+    _pack_audit(f"run {st['id']} package '{st['pack']}' on {st['target']}: {st['status']} rc={rc}"
+                f"{' (' + detail + ')' if detail else ''} after {st['finished_at'] - st['started_at']}s")
+
+
+def _pack_refresh(st, probe=True):
+    """Brings a running run's record up to date from its rc/pid files; returns the output tail."""
+    if st["status"] != "running":
+        if st["is_em"]:
+            return _pack_tail_file(os.path.join(_pack_run_dir(st["pack"], st["id"]), "output.log"), PACK_OUTPUT_TAIL_BYTES)
+        return _pack_probe_remote(st)[3] if probe else ""
+    finished, rc, alive, tail = _pack_probe_local(st) if st["is_em"] else _pack_probe_remote(st)
+    if finished is None:
+        return tail  # could not reach the appliance this time; stays "running"
+    if finished:
+        _pack_finish(st, rc)
+    elif not alive and time.time() - st["started_at"] > 15:
+        _pack_finish(st, -1, "the process ended without writing an exit code")
+    return tail
+
+
+def do_pack_status(name, run_id):
+    st = _pack_load_status(name, run_id)
+    tail = _pack_refresh(st)
+    st["output"] = tail
+    st["elapsed"] = (st["finished_at"] or int(time.time())) - st["started_at"]
+    print(json.dumps({"run": st}))
+
+
+def do_pack_kill(name, run_id):
+    st = _pack_load_status(name, run_id)
+    _pack_refresh(st)
+    if st["status"] != "running":
+        fail(f"run {run_id} is not running (status {st['status']})")
+    st["kill_requested"] = True
+    _pack_save_status(st)
+    if st["is_em"]:
+        try:
+            with open(os.path.join(_pack_run_dir(name, run_id), "pid")) as f:
+                pid = int(f.read().strip())
+            os.killpg(pid, signal.SIGTERM)
+            time.sleep(3)
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        except (OSError, ValueError) as e:
+            fail(f"could not kill the run: {e}")
+    else:
+        rdir = st["remote_dir"]
+        cmd = (f"p=$(cat {shlex.quote(rdir)}/pid 2>/dev/null); [ -n \"$p\" ] || {{ echo NO-PID; exit 0; }}; "
+               f"kill -TERM -- -$p 2>/dev/null; sleep 3; kill -KILL -- -$p 2>/dev/null; echo KILLED")
+        out, err, rc = ssh_appliance(st["target"], cmd, timeout=40)
+        if "KILLED" not in out and "NO-PID" not in out:
+            fail(f"could not kill the run on {st['target']}: {(err or out).strip()[:300]}")
+    _pack_audit(f"run {run_id} package '{name}' on {st['target']}: kill requested")
+    time.sleep(1)
+    tail = _pack_refresh(st)
+    if st["status"] == "running":
+        _pack_finish(st, 137, "killed")
+    st["output"] = tail
+    print(json.dumps({"run": st}))
+
+
+def do_pack_runs():
+    """Newest PACK_RUNS_LISTED runs across every package. Running EM runs are refreshed from their rc
+    files here (cheap); running appliance runs are left as recorded until their status is polled."""
+    root = os.path.join(PACKS_DIR, ".runs")
+    runs = []
+    if os.path.isdir(root):
+        for name in os.listdir(root):
+            for rid in os.listdir(os.path.join(root, name)):
+                try:
+                    with open(os.path.join(root, name, rid, "status.json")) as f:
+                        st = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                if st.get("status") == "running" and st.get("is_em"):
+                    _pack_refresh(st)
+                st.pop("argv", None)
+                runs.append(st)
+    runs.sort(key=lambda s: s.get("started_at", 0), reverse=True)
+    print(json.dumps({"runs": runs[:PACK_RUNS_LISTED]}))
+
+
+def do_pack_output(name, run_id):
+    st = _pack_load_status(name, run_id)
+    if st["is_em"]:
+        path = os.path.join(_pack_run_dir(name, run_id), "output.log")
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                data = f.read(PACK_OUTPUT_FULL_BYTES)
+        except OSError as e:
+            fail(f"cannot read the output: {e}")
+        text, truncated = data.decode("utf-8", errors="replace"), size > PACK_OUTPUT_FULL_BYTES
+    else:
+        out, err, rc = ssh_appliance(st["target"], f"head -c {PACK_OUTPUT_FULL_BYTES} {shlex.quote(st['remote_dir'])}/output.log; "
+                                                   f"echo; echo '##PACK##'; stat -c %s {shlex.quote(st['remote_dir'])}/output.log", timeout=120)
+        if "##PACK##" not in out:
+            fail(f"cannot read the output on {st['target']}: {(err or out).strip()[:300]}")
+        text, size_text = out.rsplit("##PACK##", 1)
+        text = text[:-1] if text.endswith("\n") else text
+        truncated = size_text.strip().isdigit() and int(size_text.strip()) > PACK_OUTPUT_FULL_BYTES
+    print(json.dumps({"text": text, "truncated": truncated, "run": {k: st[k] for k in ("id", "pack", "target", "status", "rc", "started_at", "finished_at", "command")}}))
+
+
+def do_pack_collect(name, run_id):
+    """Zip of the manifest's `outputs` (paths/globs, relative to the pack directory or absolute) as they
+    stand now on the box the run happened on -- BEGIN-BINARY stream like pluginlogszip."""
+    st = _pack_load_status(name, run_id)
+    globs = st.get("outputs") or []
+    if not globs:
+        fail("this package declares no outputs to collect")
+    for g in globs:
+        if not PACK_OUTPUT_GLOB_RE.match(g) or ".." in g.split("/"):
+            fail(f"output pattern '{g}' is not allowed")
+    # the globs are validated above (no spaces, quotes or shell metacharacters beyond * ? [ ]) and are
+    # deliberately left unquoted so the shell expands them; a pattern matching nothing is dropped by
+    # `shopt -s nullglob` rather than passed through as a literal name
+    cmd = (f"cd {shlex.quote(st['work_dir'])} && shopt -s nullglob && set -- {' '.join(globs)} && "
+           f"if [ $# -eq 0 ]; then echo NO-MATCH >&2; exit 3; fi && zip -q -r - \"$@\"")
+    if st["is_em"]:
+        proc = subprocess.Popen(["/bin/bash", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    else:
+        resolved = _resolve_target_host(st["target"])
+        proc = subprocess.Popen(
+            ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+             "-o", "ConnectTimeout=10", f"root@{resolved}", cmd],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    first = proc.stdout.read(4)
+    if not first:
+        err = proc.stderr.read().decode(errors="replace")
+        proc.wait()
+        if "NO-MATCH" in err:
+            fail("none of the package's output paths exist yet on " + st["target"])
+        fail(f"could not build the outputs zip: {err.strip()[:300] or f'exit code {proc.returncode}'}")
+    sys.stdout.write("BEGIN-BINARY\n")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(first)
+    shutil.copyfileobj(proc.stdout, sys.stdout.buffer)
+    sys.stdout.buffer.flush()
+    proc.wait()
+
+
 def main():
     original = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+
+    m = re.fullmatch(rf"packupload ({PACK_ZIP_NAME_RE.pattern[1:-1]}) (-|{PACK_USER_RE.pattern[1:-1]})", original.strip())
+    if m:
+        return do_pack_upload(m.group(1), m.group(2))
+
+    if original.strip() == "packlist":
+        return do_pack_list()
+
+    if original.strip() == "packruns":
+        return do_pack_runs()
+
+    m = re.fullmatch(rf"packinfo ({PACK_NAME_RE.pattern[1:-1]})", original.strip())
+    if m:
+        return do_pack_info(m.group(1))
+
+    m = re.fullmatch(rf"packdelete ({PACK_NAME_RE.pattern[1:-1]})", original.strip())
+    if m:
+        return do_pack_delete(m.group(1))
+
+    m = re.fullmatch(rf"packpreview ({PACK_NAME_RE.pattern[1:-1]}) ({TARGET_RE})", original.strip())
+    if m:
+        return do_pack_preview(m.group(1), m.group(2))
+
+    m = re.fullmatch(rf"packrun ({PACK_NAME_RE.pattern[1:-1]}) ({TARGET_RE}) ([0-9a-f]{{64}}) (-|{PACK_USER_RE.pattern[1:-1]})", original.strip())
+    if m:
+        return do_pack_run(m.group(1), m.group(2), m.group(3), m.group(4))
+
+    m = re.fullmatch(rf"pack(status|kill|output|collect) ({PACK_NAME_RE.pattern[1:-1]}) ({PACK_RUN_ID_RE.pattern[1:-1]})", original.strip())
+    if m:
+        return {"status": do_pack_status, "kill": do_pack_kill, "output": do_pack_output, "collect": do_pack_collect}[m.group(1)](m.group(2), m.group(3))
 
     m = re.fullmatch(rf"lookup ({IP_RE})", original.strip())
     if m:
@@ -5803,6 +6757,9 @@ def main():
         "radiuslive <target> <start>:<end> | radiusbundle <path> | radiusfile (log on stdin) | "
         "admtapstatus <target> | admtappreview <target> (values on stdin) | admtapapply <target> <digest> | admtaprestart <target> <digest> | "
         "cleanupscan <target> | cleanuppreview <target> <item,...> | cleanuprun <target> <item,...> <digest> | "
+        "packupload <zip> <user> (zip on stdin) | packlist | packinfo <name> | packdelete <name> | "
+        "packpreview <name> <target> (values on stdin) | packrun <name> <target> <digest> <user> (values on stdin) | "
+        "packstatus <name> <run> | packkill <name> <run> | packruns | packoutput <name> <run> | packcollect <name> <run> | "
         "getadmincidr | setadmincidr <cidr>)",
         code=2,
     )

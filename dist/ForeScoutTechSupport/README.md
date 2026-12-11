@@ -45,6 +45,18 @@ While the app is still answering, the **Restart app** link at the top of the pag
 
 Note: a Forescout engine start/restart on the EM also restarts the Docker daemon, which stops every container for 10-20 s. The app comes back by itself afterwards, but anything in flight at that moment is lost -- the page says "the app isn't answering, retrying" while that happens.
 
+## Scripts tab: signed packages only
+
+The Scripts tab loads a `.zip` of script files and runs it on the EM or an appliance. It accepts a package **only** when the signature inside it (`MANIFEST.sha256.sig`, RSA-SHA256 over the per-file hash list `MANIFEST.sha256`) verifies against a public key in `/root/scripts/webapp-query/pack-signers/`, every file matches its signed hash and no unsigned file is present. The check runs when the zip is loaded and again before every run. Unsigned, unknown-signer or altered packages are refused and nothing from them is kept.
+
+```
+pack-sign.py keygen --out <private folder>                      # once; keep the private key to yourself
+pack-sign.py sign <folder with scripts + manifest.json> --key <private folder>/pack-signing-key.pem
+pack-sign.py verify <package.zip> --signer pack-signers/<key>.pem
+```
+
+The manifest keys are documented at the top of `pack-sign.py`. Each run works in its own copy of the package under `/root/scripts/webapp-query/packs/.runs/` (or `/root/scripts/webapp-packs/.runs/` on an appliance); every load, run and kill is written to `scripts-audit.log` next to the wrapper.
+
 ## Uninstall
 
 ```
@@ -61,5 +73,7 @@ Leaves `./data`, `./keys`, and `./certs` in place by default (so a later re-`Dep
 - `high-admission-trace.sh` — admission analysis (Live Analyze tab, bundle Analyze buttons); installed next to the wrapper.
 - `bundle-correlate.py` — multi-bundle offline correlation (Upload & Review Bundle tab's Correlate: an EM bundle plus its appliance bundle(s), clocks aligned, EM-to-appliance disconnect timeline, error/performance sweep); installed next to the wrapper.
 - `radius-analyze.py` — RADIUS log analysis (Live Analyze and Upload & Review tabs); installed next to the wrapper. On an appliance without `python3` the logs are streamed to the EM and analysed there.
+- `pack-sign.py` — makes a signing key pair and signs script packages for the **Scripts** tab (v1.21.0). Run it on your own machine, not the EM; the private key never leaves you.
+- `pack-signers/` — the public keys whose signed packages the Scripts tab will load and run. `Deploy.sh` copies them to `/root/scripts/webapp-query/pack-signers/` (root-only; the app cannot write there). To trust another signer, drop its public `.pem` in that directory on the EM as root.
 - `python-runtime.tar.gz` — portable CPython 3.12 (python-build-standalone, x86_64, glibc 2.17+). Unpacked to `/root/scripts/webapp-query/python/` only when the EM has no `python3` of its own; `Remove.sh --purge` removes it.
 - `keys/`, `certs/`, `data/` — created by `Deploy.sh` on first install; not shipped in the package.

@@ -927,9 +927,11 @@ def abort_bundle_parts(filename, timeout=30):
     return _run_verb(f"bundlepartabort {filename}", timeout=timeout)
 
 
-def _stream_to_verb(verb_command, stream, timeout):
+def _stream_to_verb(verb_command, stream, timeout, max_bytes=None, what="Bundle"):
     """Streams `stream` to a stdin-reading EM verb in 1MB pieces (never held whole), capped at
-    MAX_UPLOAD_BYTES, and returns the verb's JSON reply."""
+    max_bytes (default MAX_UPLOAD_BYTES), and returns the verb's JSON reply."""
+    if max_bytes is None:
+        max_bytes = MAX_UPLOAD_BYTES
     if not os.path.isfile(SSH_KEY_PATH):
         raise ForescoutClientError(
             f"SSH key not found at {SSH_KEY_PATH} -- the container's key volume isn't mounted correctly."
@@ -949,10 +951,10 @@ def _stream_to_verb(verb_command, stream, timeout):
             if not block:
                 break
             sent += len(block)
-            if sent > MAX_UPLOAD_BYTES:
+            if sent > max_bytes:
                 proc.kill()
                 proc.communicate()
-                raise ForescoutClientError(f"Bundle is over the {MAX_UPLOAD_BYTES // (1024 * 1024)}MB upload limit.")
+                raise ForescoutClientError(f"{what} is over the {max_bytes // (1024 * 1024)}MB upload limit.")
             proc.stdin.write(block)
         proc.stdin.close()
     except (BrokenPipeError, OSError):
@@ -1080,3 +1082,118 @@ def policy_history(ip, window, timeout=30):
     if not WINDOW_RE.match(window or ""):
         raise ForescoutClientError(f"'{window}' is not a valid window (expected e.g. 24h, 3d, 2w).")
     return _run_verb(f"history {ip} {window}", timeout=timeout)
+
+
+# ---- Scripts tab (David, 2026-12-11): signed script packages. Every verb re-checks the package's
+# signature on the EM; this side only shapes the calls. See webapp-query.py's Scripts section and
+# pack-sign.py for the package format.
+PACK_ZIP_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,120}\.zip$")
+PACK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+PACK_RUN_ID_RE = re.compile(r"^\d{13}-[0-9a-f]{6}$")
+PACK_USER_RE = re.compile(r"^[A-Za-z0-9_.@\-]{1,64}$")
+PACK_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_PACK_BYTES = 50 * 1024 * 1024
+
+
+def _pack_user_token(username):
+    return username if username and PACK_USER_RE.match(username) else "-"
+
+
+def _pack_check(name, run_id=None):
+    if not PACK_NAME_RE.match(name or ""):
+        raise ForescoutClientError("Package name must be 1-40 lower-case letters, digits, '_' or '-'.")
+    if run_id is not None and not PACK_RUN_ID_RE.match(run_id or ""):
+        raise ForescoutClientError("Invalid run id.")
+
+
+def upload_pack(filename, stream, username, timeout=300):
+    if not PACK_ZIP_NAME_RE.match(filename or ""):
+        raise ForescoutClientError("Package filename must end in .zip (letters/digits/./-/_ only).")
+    return _stream_to_verb(f"packupload {filename} {_pack_user_token(username)}", stream, timeout,
+                           max_bytes=MAX_PACK_BYTES, what="Package")
+
+
+def list_packs(timeout=40):
+    return _run_verb("packlist", timeout=timeout)
+
+
+def pack_info(name, timeout=40):
+    _pack_check(name)
+    return _run_verb(f"packinfo {name}", timeout=timeout)
+
+
+def delete_pack(name, timeout=30):
+    _pack_check(name)
+    return _run_verb(f"packdelete {name}", timeout=timeout)
+
+
+def _pack_values_json(values, extra):
+    if not isinstance(values, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in values.items()):
+        raise ForescoutClientError("Argument values must be strings.")
+    if not isinstance(extra, str):
+        raise ForescoutClientError("Extra arguments must be text.")
+    return json.dumps({"values": values, "extra": extra})
+
+
+def pack_preview(name, target, values, extra, timeout=60):
+    _pack_check(name)
+    if not valid_target(target):
+        raise ForescoutClientError(f"'{target}' is not a valid target.")
+    return _run_verb(f"packpreview {name} {target}", timeout=timeout, input=_pack_values_json(values, extra))
+
+
+def pack_run(name, target, digest, username, values, extra, timeout=400):
+    _pack_check(name)
+    if not valid_target(target):
+        raise ForescoutClientError(f"'{target}' is not a valid target.")
+    if not PACK_DIGEST_RE.match(digest or ""):
+        raise ForescoutClientError("Invalid preview digest -- preview again.")
+    return _run_verb(f"packrun {name} {target} {digest} {_pack_user_token(username)}", timeout=timeout,
+                     input=_pack_values_json(values, extra))
+
+
+def pack_status(name, run_id, timeout=90):
+    _pack_check(name, run_id)
+    return _run_verb(f"packstatus {name} {run_id}", timeout=timeout)
+
+
+def pack_kill(name, run_id, timeout=90):
+    _pack_check(name, run_id)
+    return _run_verb(f"packkill {name} {run_id}", timeout=timeout)
+
+
+def pack_runs(timeout=60):
+    return _run_verb("packruns", timeout=timeout)
+
+
+def pack_output(name, run_id, timeout=180):
+    _pack_check(name, run_id)
+    return _run_verb(f"packoutput {name} {run_id}", timeout=timeout)
+
+
+def pack_collect(name, run_id):
+    """Zip of the run's declared outputs -- same BEGIN-BINARY Popen convention as download_plugin_logs_zip."""
+    _pack_check(name, run_id)
+    if not os.path.isfile(SSH_KEY_PATH):
+        raise ForescoutClientError(
+            f"SSH key not found at {SSH_KEY_PATH} -- the container's key volume isn't mounted correctly."
+        )
+    cmd = [
+        "ssh", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "ConnectTimeout=10", "-i", SSH_KEY_PATH, f"root@{EM_HOST}", f"packcollect {name} {run_id}",
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise ForescoutClientError("ssh is not available in this container.")
+    marker = proc.stdout.readline()
+    if marker.strip() != b"BEGIN-BINARY":
+        rest = proc.stdout.read()
+        proc.wait()
+        raw = marker + rest
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            raise ForescoutClientError(f"Unexpected response from the EM: {raw[:300]!r}")
+        raise ForescoutClientError(data.get("error", "Unknown error building the outputs zip."))
+    return proc
